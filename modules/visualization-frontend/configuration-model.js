@@ -8,7 +8,10 @@ export const deviceChannels=value=>value.outputBackend==='wasapi'?['L','R']:layo
 // Destinations live exclusively in aes67.flows. aes67.name is deliberately
 // absent: an unset name means the runtime picks NSP-<COMPUTERNAME>, and saving
 // must not inject a default for it. Packetization is driven by aes67.ptimeUs.
-export const aes67Defaults={ptimeUs:1000,payloadType:96,srcInterfaceIp:'',ptpDomain:0,sapAddress:'',sapIntervalMs:30000};
+export const aes67Defaults={ptimeUs:1000,pacing:'lowLatency',payloadType:96,srcInterfaceIp:'',ptpDomain:0,sapAddress:'',sapIntervalMs:30000};
+// aes67.pacing: lowLatency spins through the whole packet interval, standard
+// waits on the timer only. Mirrors aes67_config.zig Pacing.
+export const aes67Pacings=['lowLatency','standard'];
 // One AES67 RTP flow carries at most 8 L24 channels (48 frames x 8 ch x 3 B
 // = 1152 B <= the 1440 B RFC 3550 budget). The backend accepts 1-8 explicit
 // flows whose contiguous channel offsets sum to the layout channel count; the
@@ -276,6 +279,7 @@ export function aes67BlockProblems(aes,channels){
  // ptimeUs drives packetization.
  const samples=aes67SamplesPerPacket(48000,aes?.ptimeUs??1000);
  if(samples===null)problems.push({path:'aes67.ptimeUs',message:'AES67 ptimeUs 必须是 1000 或 4000 微秒'});
+ if(!aes67Pacings.includes(aes?.pacing??'lowLatency'))problems.push({path:'aes67.pacing',message:'AES67 发送节拍模式必须是 lowLatency 或 standard'});
  if(Object.hasOwn(aes??{},'sapAddress')&&String(aes.sapAddress??'')!==''&&!multicastIpv4(aes.sapAddress))problems.push({path:'aes67.sapAddress',message:'AES67 SAP 组必须是空或有效的组播 IPv4'});
  if(Object.hasOwn(aes??{},'sapIntervalMs')&&!intRange(aes.sapIntervalMs,1000,300000))problems.push({path:'aes67.sapIntervalMs',message:'AES67 SAP 间隔必须在 1000–300000 ms'});
  if(!intRange(aes?.payloadType,96,127))problems.push({path:'aes67.payloadType',message:'AES67 payloadType 必须在 96–127'});

@@ -531,6 +531,11 @@
           "default": 1000,
           "description": "Packet time in microseconds: the 1 ms media profile (48 samples) or the optional 4 ms row (192 samples at 48 kHz), AES67-2023 Table 2. The 1440-byte RTP payload budget bounds each flow: at 4 ms with L24 (192 samples x 3 bytes) a flow carries at most two channels, so a wider layout is split into several flows or planned automatically from groupBase; an explicit flow over the budget is rejected with InvalidAes67FlowChannels."
         },
+        "pacing": {
+          "enum": ["lowLatency", "standard"],
+          "default": "lowLatency",
+          "description": "Wake strategy for the RTP send grid. lowLatency spins on QPC through the whole packet interval: p99 wake lateness stays far below one packet time (about 50 us measured) at roughly one core per stream. standard waits on the high-resolution timer only: lowest CPU (about 0.2 core), wake lateness follows the OS timer granularity (about 0.5 ms typical, 1.2 ms p99 on Windows) so the receiver needs a larger playout buffer."
+        },
         "codec": {
           "enum": ["L16", "L24"],
           "description": "Linear PCM encoding. Omitted selects L24, the production encoding; L16 stays selectable. 16-bit is 2 bytes/sample, 24-bit 3 bytes/sample, both big-endian per RFC 3551/RFC 3190."

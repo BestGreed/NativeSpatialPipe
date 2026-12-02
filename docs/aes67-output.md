@@ -31,6 +31,7 @@ Select AES67 in the playback configuration panel or set `outputBackend` to `"aes
       "aes67": {
         "name": "NSP-Studio",
         "ptimeUs": 1000,
+        "pacing": "lowLatency",
         "codec": "L24",
         "groupBase": "239.69.0.1",
         "payloadType": 96,
@@ -50,6 +51,7 @@ Fields:
 
 - `name`: optional device/session name (printable ASCII, trimmed length at most 63). Omitted or blank derives `NSP-<COMPUTERNAME>` when the session opens. The name appears in the SDP `o=` username, `s=` and `i=` lines; spaces survive in `s=`/`i=` and fold to `-` in the `o=` token. CR/LF and other control characters are rejected.
 - `ptimeUs`: 1000 or 4000. Default 1000. At 48 kHz that is 48 or 192 samples per packet. 4 ms is for sinks that cannot hold a 1 ms packet. The 1440-byte RTP payload budget bounds each flow: at 4 ms with L24 (192 samples x 3 bytes) a flow carries at most two channels, so a wider layout must be split into several flows or left to automatic planning from `groupBase`; an explicit flow over the budget is rejected with `InvalidAes67FlowChannels`.
+- `pacing`: `"lowLatency"` (default) or `"standard"`. The pacer always sends on the packet grid; this setting only decides how the thread waits for the next deadline. `lowLatency` spins on QPC through the whole packet interval: p99 wake lateness stays around 50 us, at roughly one core per stream. `standard` sleeps on the high-resolution waitable timer and spends no CPU spinning (about 0.2 core), but its wake lateness follows the OS timer granularity (about 0.5 ms typical and 1.2 ms p99 on Windows), so the receiver needs a larger playout buffer. The choice is applied at session start; the web settings page exposes it as a two-option picker in the advanced panel.
 - `codec`: `"L16"` (2 bytes/sample) or `"L24"` (3 bytes/sample), both big-endian. Omitted selects L24.
 - `flows`: each flow carries 1-8 channels (AES67 media profile). The 1440-byte RTP budget can lower that: at 4 ms, L24 fits only two channels per flow, so a 16-channel layout becomes eight flows.
 - `groupBase` or explicit `flows`: derived multicast flows all use the base port and differ by group (flow k = base + k). Explicit file/ABI rows may name another even port for migration or lab use; the web editor keeps them on the base port. Unicast flows keep one destination and walk the port by two (base + 2k), because the odd neighbour is RTCP.
@@ -59,7 +61,7 @@ Protocol-fixed values are not part of the configuration surface: 48 kHz media ra
 
 ### Latency
 
-The ring is a safety buffer, not a latency target. Prebuffer is one packet (48 frames at 1 ms, 192 at 4 ms) and only decides silence versus real audio, so it adds no delay. A steady 10 ms host block fills at most one block and the 1 ms pacer drains it; the ring never treats a block's arrival as backlog. Capacity (30 ms) is the only bound: only a producer jump larger than the whole ring re-anchors, late blocks are trimmed, and missing slices are zero-filled. A producer that outruns the capacity is rejected instead of silently discarding audio the pacer was about to send. There are no user-tunable latency knobs.
+The ring is a safety buffer, not a latency target. Prebuffer is one packet (48 frames at 1 ms, 192 at 4 ms) and only decides silence versus real audio, so it adds no delay. A steady 10 ms host block fills at most one block and the 1 ms pacer drains it; the ring never treats a block's arrival as backlog. Capacity (30 ms) is the only bound: only a producer jump larger than the whole ring re-anchors, late blocks are trimmed, and missing slices are zero-filled. A producer that outruns the capacity is rejected instead of silently discarding audio the pacer was about to send. There are no user-tunable latency knobs; `aes67.pacing` trades sender CPU against wake jitter, not the grid itself.
 
 The host delivers PCM in 480-frame (10 ms) blocks. That block is not an extra queue: it is the capture/render unit. Its duration sets the age of the oldest sample in a completed block, so an acoustic end-to-end number that counts sample age includes up to 10 ms. The time from block completion to RTP wire is separate and is the figure comparable to a backend's transmit latency; with a one-packet prebuffer it can be on the order of the 1 ms ptime, not another 10 ms. Always state which definition a latency number uses.
 
@@ -99,7 +101,11 @@ Packet captures remain the way to inspect individual announcements. The module d
 
 RTP timestamps are absolute media-clock sample positions (`mediaclk:direct=0`) and advance by exactly the packet's sample count. A late wake sends the oldest retained slots first, one packet and one PCM slice per flow per slot. Catch-up is bounded to 2 ms of audio, so a wake sends at most two 1 ms slots (or one 4 ms slot); further excess is discarded and the sequence/timestamp jump by the same number of slots. Before prebuffer completes and during underrun, missing slices are zero-filled.
 
-The Windows pacer at 1 ms ptime spins the whole packet period on QPC and sends at the exact grid deadline. At 4 ms it arms the waitable timer and spins only the last eighth of the slot. A relative waitable timer rounds up, so the spin absorbs that rounding; the sender never waits for late audio, it sends silence and re-anchors instead.
+The Windows pacer sends at the exact grid deadline and only chooses how it waits for it. The `lowLatency` profile spins on QPC through the whole packet interval at 1 ms ptime (at 4 ms it arms the waitable timer and spins only the last eighth of the slot): a relative waitable timer rounds up and the spin absorbs that rounding. The `standard` profile arms the timer for the whole remaining interval and never spins. Either way the sender never waits for late audio; it sends silence and re-anchors instead.
+
+Measured on the FLP01 sender (Windows 11, i5-14500HX, 1 ms ptime, 16 channels): `lowLatency` costs about 1.1 core with 50 us p99 wake lateness; `standard` costs about 0.22 core with 1.17 ms p99 lateness, and a step between them (timer plus a fixed 500 us bias) measured 0.42 core with 650 us p99. The ABI carries the choice in reserved byte 0 of the revision-2 configuration block (0 = lowLatency, 1 = standard); `nsp_aes67.h` and INTERFACE.md document it.
+
+The receiver side sees the difference as buffer requirement: a clean 2 ms playout buffer needs a deadline miss rate below one packet period, which the 1.25 ms p99 of `standard` cannot promise at 1 ms ptime. Keep `lowLatency` for 1 ms links and use `standard` when the receiver can hold 4 ms or when the sender CPU must stay low.
 
 RTP sockets are marked AF41 (DSCP 34) and PTP sockets EF (DSCP 46) per AES67-2023 sec 6.2. The RTP marker bit is always zero: AES67 assigns it no meaning here, and the Merging RAVENNA LKM would read the byte as a wrong payload type. Payloads are L16/L24 big-endian; the 1440-byte RTP payload limit is checked before every send.
 

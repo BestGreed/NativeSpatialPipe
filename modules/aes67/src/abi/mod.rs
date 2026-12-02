@@ -2,7 +2,7 @@
 use crate::{
     ptp,
     rtp::{Encoding, Flow},
-    session::{self, Config, Counters, Event, Session},
+    session::{self, Config, Counters, Event, Pacing, Session},
     time::{
         PacketTiming, SUPPORTED_PACKET_TIMES_US, SUPPORTED_SAMPLE_RATES, TimestampMode,
     },
@@ -83,8 +83,8 @@ pub struct ConfigV1 {
 }
 
 /// Extended configuration carrying packet time, encoding and SAP behavior.
-/// Callers pass struct_size = sizeof(NspAes67Config) (168); 152 is accepted
-/// for this revision's prefix and 128 for the original revision.
+/// Callers pass struct_size = sizeof(NspAes67Config) (160); 144 is accepted
+/// for this revision's prefix and 120 for the original revision.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ConfigV2 {
@@ -97,6 +97,8 @@ pub struct ConfigV2 {
     /// SAP announcement group; all zero selects RFC 2974's 224.2.127.254.
     pub sap_address: [u8; 4],
     pub bit_depth: u8,
+    /// reserved[0] selects the pacing profile (0 = low-latency spin,
+    /// 1 = standard timer); every other byte must stay zero.
     pub reserved: [u8; 7],
 }
 
@@ -116,6 +118,15 @@ pub struct ConfigV3 {
     pub base: ConfigV2,
     pub reserved: [u8; 16],
 }
+
+// The three accepted struct_size values and the offsets the Zig mirror and
+// nsp_aes67.h document. Drift here silently reinterprets a caller's memory.
+const _: () = assert!(mem::size_of::<ConfigV1>() == 120);
+const _: () = assert!(mem::size_of::<ConfigV2>() == 144);
+const _: () = assert!(mem::size_of::<ConfigV3>() == 160);
+const _: () = assert!(mem::offset_of!(ConfigV1, flows) == 80);
+const _: () = assert!(mem::offset_of!(ConfigV2, packet_time_us) == 120);
+const _: () = assert!(mem::offset_of!(ConfigV3, reserved) == 144);
 
 impl ConfigV3 {
     #[allow(dead_code)]
@@ -247,11 +258,16 @@ unsafe fn config(raw: *const ConfigV1) -> Option<Config> {
         frames_per_packet,
         sap_address,
         bit_depth,
+        pacing,
     ) = match revision {
         Revision::V3 => {
             let v3 = unsafe { &*raw.cast::<ConfigV3>() };
+            // reserved[0] of the V2 block selects the pacing profile; every
+            // other reserved byte stays zero, so an old caller always means
+            // the low-latency spin default.
+            let pacing = Pacing::from_abi(v3.base.reserved[0])?;
             if v3.reserved != [0; 16]
-                || v3.base.reserved != [0; 7]
+                || v3.base.reserved[1..] != [0; 6]
                 || v3.base.base.reserved != [0; 2]
             {
                 return None;
@@ -263,11 +279,13 @@ unsafe fn config(raw: *const ConfigV1) -> Option<Config> {
                 v3.base.frames_per_packet,
                 v3.base.sap_address,
                 v3.base.bit_depth,
+                pacing,
             )
         }
         Revision::V2 => {
             let v2 = unsafe { &*raw.cast::<ConfigV2>() };
-            if v2.reserved != [0; 7] || v2.base.reserved != [0; 2] {
+            let pacing = Pacing::from_abi(v2.reserved[0])?;
+            if v2.reserved[1..] != [0; 6] || v2.base.reserved != [0; 2] {
                 return None;
             }
             (
@@ -277,6 +295,7 @@ unsafe fn config(raw: *const ConfigV1) -> Option<Config> {
                 v2.frames_per_packet,
                 v2.sap_address,
                 v2.bit_depth,
+                pacing,
             )
         }
         Revision::V1 => {
@@ -284,7 +303,7 @@ unsafe fn config(raw: *const ConfigV1) -> Option<Config> {
             if v1.reserved != [0; 2] {
                 return None;
             }
-            (v1, 0, 0, 0, DEFAULT_SAP_ADDRESS, 0)
+            (v1, 0, 0, 0, DEFAULT_SAP_ADDRESS, 0, Pacing::LowLatency)
         }
     };
 
@@ -534,6 +553,7 @@ unsafe fn config(raw: *const ConfigV1) -> Option<Config> {
         sap_destination: sap_address,
         timing,
         encoding,
+        pacing,
     })
 }
 #[unsafe(no_mangle)]

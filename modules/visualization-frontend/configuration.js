@@ -103,6 +103,7 @@ function render(){
   const advancedHeading=text=>{const p=document.createElement('p');p.className='config-advanced-heading';p.textContent=text;advanced.append(p);};
   advancedHeading('打包与负载');
   const ptime=field(advanced,'aes67.ptimeUs','包时间（ptime）','integer',[{value:1000,label:'1 ms · 48 帧'},{value:4000,label:'4 ms · 192 帧'}],'1 ms 是 AES67 媒体配置的基线；4 ms 只适合网络抖动大或接收端缓冲充足的场景（每流通道数会减少）。');
+  field(advanced,'aes67.pacing','发送节拍模式','text',[{value:'lowLatency',label:'低延迟 · 整槽自旋（抖动最小，约 1 核/流）'},{value:'standard',label:'标准 · 纯定时器（CPU 最低，抖动跟随系统定时器）'}],'低延迟模式用 QPC 自旋占满整个包间隔，p99 抖动约 50 µs，但每路流大约占用一个核；标准模式只用高精度定时器等待，CPU 低一个数量级，代价是唤醒抖动受系统定时器限制（Windows 上 p99 约 1.2 ms），接收端需要更大的播放缓冲。');
   field(advanced,'aes67.payloadType','RTP payloadType','integer',null,'动态负载类型范围 96–127，AES67 默认 96。');
   field(advanced,'aes67.sapAddress','SAP 公告组（可空）','text',null,'留空使用 224.2.127.254:9875；也可填自定义组播组。');
   field(advanced,'aes67.sapIntervalMs','SAP 公告间隔（ms）','integer',null,'1000–300000，默认 30000。');

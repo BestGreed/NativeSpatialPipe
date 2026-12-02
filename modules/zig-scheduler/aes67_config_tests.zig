@@ -29,6 +29,18 @@ test "defaults are the AES67 baseline: 48 kHz, 1 ms, L24, 5004" {
     try std.testing.expectEqual(@as(f64, 1000.0), prepared.packetsPerSecond());
 }
 
+test "pacing defaults to the low-latency spin and maps to the ABI byte" {
+    const defaults = try cfg.prepare(multicastFile(), 2);
+    try std.testing.expectEqual(cfg.Pacing.lowLatency, defaults.pacing);
+    var file = multicastFile();
+    file.pacing = .standard;
+    const standard = try cfg.prepare(file, 2);
+    try std.testing.expectEqual(cfg.Pacing.standard, standard.pacing);
+    // ABI reserved byte 0: 0 = spin, 1 = timer.
+    try std.testing.expectEqual(@as(u8, 0), cfg.Pacing.lowLatency.toByte());
+    try std.testing.expectEqual(@as(u8, 1), cfg.Pacing.standard.toByte());
+}
+
 test "latency is fixed: one packet of prebuffer and a 30 ms safety ring" {
     var file = multicastFile();
     const one_ms = try cfg.prepare(file, 16);

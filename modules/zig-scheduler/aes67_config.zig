@@ -33,6 +33,24 @@ pub const supported_sample_rates = [_]u32{fixed_sample_rate};
 /// The 1 ms media profile plus the optional 4 ms row.
 pub const supported_packet_times_us = [_]u16{ 1_000, 4_000 };
 
+/// Wake strategy for the RTP send grid (playback.json `aes67.pacing`).
+/// lowLatency spins on QPC through the whole packet interval: p99 wake
+/// lateness stays far below one packet time at about one core per stream.
+/// standard waits on the high-resolution timer only: lowest CPU, wake
+/// lateness follows the OS timer granularity (~0.5 ms typical, ~1.2 ms p99).
+pub const Pacing = enum {
+    lowLatency,
+    standard,
+
+    /// ABI reserved byte 0 of the revision-2 config block.
+    pub fn toByte(self: Pacing) u8 {
+        return switch (self) {
+            .lowLatency => 0,
+            .standard => 1,
+        };
+    }
+};
+
 /// Linear PCM encoding (AES67-2023 sec 7.1 line 1411-1414): L16 per RFC 3551
 /// 4.5.11 and L24 per RFC 3190 clause 4.
 pub const BitDepth = enum(u8) {
@@ -112,6 +130,8 @@ pub const Ptp = struct {
 pub const File = struct {
     /// Packet time in microseconds: 1000 or 4000.
     ptimeUs: u16 = 1_000,
+    /// Wake strategy; omitted keeps the low-latency spin default.
+    pacing: Pacing = .lowLatency,
     /// null selects L24, the production encoding; L16 stays selectable.
     codec: ?BitDepth = null,
     /// Session base port for derived flows; must be even and in 1024-65534.
@@ -252,6 +272,7 @@ pub const Prepared = struct {
     source_filter: bool = false,
     sap_interval_ms: u32 = default_sap_interval_ms,
     sap_address: [4]u8 = .{ 224, 2, 127, 254 },
+    pacing: Pacing = .lowLatency,
 
     pub fn ptimeMilliseconds(self: Prepared) f64 {
         return @as(f64, @floatFromInt(self.frames_per_packet)) * 1000.0 / @as(f64, @floatFromInt(self.sample_rate));
@@ -377,6 +398,7 @@ pub fn prepare(file: File, channels: usize) !Prepared {
         .source_filter = file.sourceFilter,
         .sap_interval_ms = file.sapIntervalMs,
         .sap_address = sap_address,
+        .pacing = file.pacing,
     };
     for (0..channels) |index| prepared.channel_map[index] = @intCast(index);
 

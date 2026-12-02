@@ -79,6 +79,13 @@ test "AES67 schema block matches the disabled-by-default transport contract" {
     try std.testing.expect(field(properties, "ssrc") == .null);
     try std.testing.expect(field(properties, "ptpGmid") == .null);
     try std.testing.expectEqual(@as(i64, 1_000), field(field(properties, "ptimeUs"), "default").integer);
+    // Pacing is a two-value choice: low-latency spin or standard timer.
+    const pacing = field(properties, "pacing");
+    try std.testing.expectEqualStrings("lowLatency", field(pacing, "default").string);
+    const pacingValues = items(field(pacing, "enum"));
+    try std.testing.expectEqual(@as(usize, 2), pacingValues.len);
+    try std.testing.expectEqualStrings("lowLatency", pacingValues[0].string);
+    try std.testing.expectEqualStrings("standard", pacingValues[1].string);
     try std.testing.expect(field(properties, "destIp") == .null);
     try std.testing.expect(field(properties, "port") == .null);
     const flows = field(properties, "flows");

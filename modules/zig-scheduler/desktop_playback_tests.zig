@@ -326,6 +326,23 @@ test "flows-only AES67 documents validate" {
     try std.testing.expectEqual(@as(?[4]u8, .{ 192, 0, 2, 63 }), prepared.flows[1].source_ip);
 }
 
+test "AES67 pacing parses from the document and defaults to low latency" {
+    const playback = @import("desktop_playback.zig");
+    const cfg = @import("aes67_config.zig");
+    const allocator = std.testing.allocator;
+    const document = "{\"renderer\":\"roar\",\"mode\":\"olr\",\"outputBackend\":\"aes67\",\"outputLayout\":\"7.1.4\",\"sourcePolicy\":\"fixed\",\"channelOrder\":\"olr\",\"sampleRate\":48000,\"clockSync\":true,\"drainTimeoutMs\":5000,\"bridgeDll\":\"C:/fixture/bridge.dll\",\"aes67\":{\"srcInterfaceIp\":\"192.0.2.63\",\"groupBase\":\"239.69.0.1\",\"pacing\":\"standard\"}}";
+    var parsed = try playback.parse(allocator, document);
+    defer parsed.deinit();
+    try parsed.value.validate();
+    const standard = try cfg.prepare(parsed.value.aes67.?, parsed.value.channelCount());
+    try std.testing.expectEqual(cfg.Pacing.standard, standard.pacing);
+    const without = "{\"renderer\":\"roar\",\"mode\":\"olr\",\"outputBackend\":\"aes67\",\"outputLayout\":\"7.1.4\",\"sourcePolicy\":\"fixed\",\"channelOrder\":\"olr\",\"sampleRate\":48000,\"clockSync\":true,\"drainTimeoutMs\":5000,\"bridgeDll\":\"C:/fixture/bridge.dll\",\"aes67\":{\"srcInterfaceIp\":\"192.0.2.63\",\"groupBase\":\"239.69.0.1\"}}";
+    var defaults = try playback.parse(allocator, without);
+    defer defaults.deinit();
+    const low_latency = try cfg.prepare(defaults.value.aes67.?, defaults.value.channelCount());
+    try std.testing.expectEqual(cfg.Pacing.lowLatency, low_latency.pacing);
+}
+
 test "AES67 requires the fixed 48 kHz renderer rate" {
     var value = @import("desktop_playback.zig").Config{
         .bridgeDll = "C:\\fixture\\bridge.dll",

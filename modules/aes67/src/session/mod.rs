@@ -65,6 +65,37 @@ pub struct Counters {
     pub fit_rms_ns: f64,
 }
 
+/// Wake strategy for the RTP send grid. Chosen once per session through
+/// playback.json `aes67.pacing` and carried in ABI reserved byte 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pacing {
+    /// Whole-interval QPC spin: p99 wake lateness stays far below one packet
+    /// time at the cost of about one core per stream.
+    #[default]
+    LowLatency,
+    /// Waitable timer only, no spinning: minimal CPU, wake lateness follows
+    /// the OS timer granularity (about 0.5 ms typical, ~1.2 ms p99 here).
+    Standard,
+}
+
+impl Pacing {
+    /// ABI byte: 0 keeps the low-latency default, 1 selects the timer.
+    pub fn from_abi(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::LowLatency),
+            1 => Some(Self::Standard),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowLatency => "low_latency",
+            Self::Standard => "standard",
+        }
+    }
+}
+
 pub struct Config {
     pub channels: usize,
     pub inputs: usize,
@@ -82,6 +113,7 @@ pub struct Config {
     pub sap_destination: std::net::Ipv4Addr,
     pub timing: PacketTiming,
     pub encoding: Encoding,
+    pub pacing: Pacing,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +434,17 @@ const CATCH_UP_BUDGET_NS: i128 = 2_000_000;
 /// for one iteration; arming the timer there would add another ~0.5 ms wake-up,
 /// so the whole-slot mode skips the timer entirely and busy-waits through that
 /// short window. At 4 ms the short spin lets the timer cover the wait.
+/// Spin budget for the chosen pacing profile. `standard` spends no CPU
+/// spinning while a high-resolution timer exists; without one `wait()`
+/// returns immediately, so the standard profile would become a busy loop
+/// and the shipped per-packet-time heuristic applies instead.
+fn spin_budget(pacing: Pacing, timer_ready: bool, packet_time_us: u32, slot_period_ns: i128) -> i128 {
+    match pacing {
+        Pacing::Standard if timer_ready => 0,
+        _ => spin_budget_ns(packet_time_us, slot_period_ns),
+    }
+}
+
 pub(crate) fn spin_budget_ns(packet_time_us: u32, slot_period_ns: i128) -> i128 {
     if packet_time_us <= 1_000 {
         slot_period_ns.max(1)
@@ -482,7 +525,16 @@ impl Network {
         let max_catch_up = catch_up_slots(run.config.timing.slot_period_ns(), CATCH_UP_BUDGET_NS);
         let pacer = pacer::Pacer::new();
         let slot_period_ns = run.config.timing.slot_period_ns();
-        let spin_ns = spin_budget_ns(run.config.timing.packet_time_us(), slot_period_ns);
+        // Pacing profiles: lowLatency spins through the whole packet interval
+        // (below one packet time the timer alone cannot hold p99), standard
+        // sleeps on the high-resolution timer and spends no CPU spinning.
+        let timer_ready = pacer.timer() == "high_resolution_waitable_timer";
+        let spin_ns = spin_budget(
+            run.config.pacing,
+            timer_ready,
+            run.config.timing.packet_time_us(),
+            slot_period_ns,
+        );
         // A whole-slot spin leaves no room for the timer's ~0.5 ms rounding.
         // Keep the timer for the coarser modes only; in the fine modes an
         // occasional fit update that moves the deadline more than one slot
@@ -613,10 +665,11 @@ impl Network {
                 let samples = run.config.timing.samples_per_packet();
                 let _ = writeln!(
                     io::stderr(),
-                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={}",
+                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} pacing={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={}",
                     pacer.timer(),
                     pacer.priority(),
                     run.config.timing.sample_rate(),
+                    run.config.pacing.label(),
                     run.config.timing.packet_time_us(),
                     samples,
                     c.packets,
@@ -1143,6 +1196,7 @@ mod tests {
             sap_destination: std::net::Ipv4Addr::new(224, 2, 127, 254),
             timing: PacketTiming::new(48_000, 1_000).unwrap(),
             encoding: Encoding::L24,
+            pacing: Pacing::LowLatency,
         }
     }
 
@@ -1182,6 +1236,29 @@ mod tests {
         assert_eq!(catch_up_slots(1, 20_000_000), 2);
         assert_eq!(catch_up_slots(0, 2_000_000), 2);
         assert_eq!(catch_up_slots(1_000_000, 1), 1);
+    }
+
+    #[test]
+    fn pacing_profile_maps_from_the_abi_reserved_byte_only() {
+        assert_eq!(Pacing::from_abi(0), Some(Pacing::LowLatency));
+        assert_eq!(Pacing::from_abi(1), Some(Pacing::Standard));
+        assert_eq!(Pacing::from_abi(2), None);
+        assert_eq!(Pacing::default(), Pacing::LowLatency);
+        assert_eq!(Pacing::LowLatency.label(), "low_latency");
+        assert_eq!(Pacing::Standard.label(), "standard");
+    }
+
+    #[test]
+    fn standard_pacing_spins_nothing_while_the_timer_is_available() {
+        // 1 ms: the low-latency profile spins the whole slot, standard none.
+        assert_eq!(spin_budget(Pacing::LowLatency, true, 1_000, 1_000_000), 1_000_000);
+        assert_eq!(spin_budget(Pacing::Standard, true, 1_000, 1_000_000), 0);
+        // 4 ms keeps the eighth-slot spin for low latency, none for standard.
+        assert_eq!(spin_budget(Pacing::LowLatency, true, 4_000, 4_000_000), 500_000);
+        assert_eq!(spin_budget(Pacing::Standard, true, 4_000, 4_000_000), 0);
+        // No high-resolution timer: wait() is a no-op, so standard must spin.
+        assert_eq!(spin_budget(Pacing::Standard, false, 1_000, 1_000_000), 1_000_000);
+        assert_eq!(spin_budget(Pacing::Standard, false, 4_000, 4_000_000), 500_000);
     }
 
     #[test]

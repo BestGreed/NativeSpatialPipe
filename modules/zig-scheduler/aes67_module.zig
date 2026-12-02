@@ -263,6 +263,8 @@ pub const Session = struct {
             .frames_per_packet = prepared.frames_per_packet,
             .sap_address = prepared.sap_address,
             .bit_depth = @intFromEnum(prepared.bit_depth),
+            // reserved[0] carries the pacing profile; the rest stays zero.
+            .reserved = .{ prepared.pacing.toByte(), 0, 0, 0, 0, 0, 0 },
         };
         const path = try u.join(&.{ root, @import("native.zig").default_aes67_module });
         defer u.a.free(path);

@@ -39,12 +39,13 @@ typedef struct NspAes67Flow {
 } NspAes67Flow;
 
 /*
- * Extended configuration, 168 bytes (revision 3). Callers pass
- * struct_size = sizeof(NspAes67Config). The 128- and 152-byte prefixes are
- * accepted for older callers: 128 defaults to 48 kHz / L24 / 1 ms / port 5004
- * / SAP 224.2.127.254 / PTP follower, 152 additionally defaults to the 1 ms
- * packet time. Every reserved byte must be zero; a non-zero byte rejects the
- * configuration.
+ * Extended configuration, 160 bytes (revision 3). Callers pass
+ * struct_size = sizeof(NspAes67Config). The 120- and 144-byte prefixes are
+ * accepted for older callers: 120 defaults to 48 kHz / L24 / 1 ms / port 5004
+ * / SAP 224.2.127.254 / PTP follower, 144 additionally defaults to the 1 ms
+ * packet time. Byte 0 of the revision-2 reserved block selects the pacing
+ * profile; every other reserved byte must be zero and a non-zero value there
+ * rejects the configuration.
  */
 typedef struct NspAes67Config {
     uint32_t struct_size, channels, sample_rate, buffer_ms, prebuffer_ms;
@@ -73,6 +74,10 @@ typedef struct NspAes67Config {
     uint8_t sap_address[4];
     /* 0 = L24, 1 = L16. */
     uint8_t bit_depth;
+    /* reserved[0] = pacing profile: 0 spins on QPC through the whole packet
+     * interval (lowest jitter, about one core per stream), 1 waits on the
+     * high-resolution timer only (lowest CPU, jitter follows the OS timer).
+     * reserved[1..7] must be zero. */
     uint8_t reserved[7];
     /* Revision 3 reserved bytes (PTP topology, BMCA and GM datasets used to
      * live here). The sender is a follower only, so these bytes must be zero;
@@ -134,10 +139,10 @@ int nsp_aes67_submit_leased(void *context, uint64_t first_frame, const float *pc
 #define NSP_AES67_STATIC_ASSERT _Static_assert
 #endif
 NSP_AES67_STATIC_ASSERT(sizeof(NspAes67Flow) == 24, "NspAes67Flow layout");
-NSP_AES67_STATIC_ASSERT(sizeof(NspAes67Config) == 168, "NspAes67Config layout");
-NSP_AES67_STATIC_ASSERT(offsetof(NspAes67Config, flows) == 88, "flows offset");
-NSP_AES67_STATIC_ASSERT(offsetof(NspAes67Config, packet_time_us) == 128, "packet_time_us offset");
-NSP_AES67_STATIC_ASSERT(offsetof(NspAes67Config, reserved_v3) == 152, "reserved_v3 offset");
+NSP_AES67_STATIC_ASSERT(sizeof(NspAes67Config) == 160, "NspAes67Config layout");
+NSP_AES67_STATIC_ASSERT(offsetof(NspAes67Config, flows) == 80, "flows offset");
+NSP_AES67_STATIC_ASSERT(offsetof(NspAes67Config, packet_time_us) == 120, "packet_time_us offset");
+NSP_AES67_STATIC_ASSERT(offsetof(NspAes67Config, reserved_v3) == 144, "reserved_v3 offset");
 NSP_AES67_STATIC_ASSERT(sizeof(NspAes67Event) == 12, "NspAes67Event layout");
 NSP_AES67_STATIC_ASSERT(sizeof(NspAes67PtpStatus) == 80, "NspAes67PtpStatus layout");
 NSP_AES67_STATIC_ASSERT(sizeof(NspAes67RingStats) == 32, "NspAes67RingStats layout");

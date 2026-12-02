@@ -707,14 +707,26 @@ fn packet_time_and_bit_depth_validation() {
     l16.base.default_dest_ip = IP.octets();
     let config = unsafe { super::config((&l16).cast()) }.unwrap();
     assert_eq!(config.encoding, Encoding::L16);
+    assert_eq!(config.pacing, Pacing::LowLatency);
     let mut bad_depth = auto_config(2, 48_000, 1_000, 2);
     bad_depth.base.default_dest_ip = IP.octets();
     assert!(unsafe { super::config((&bad_depth).cast()) }.is_none());
-    // The extended struct must not carry unknown reserved bits.
+    // reserved[0] selects the pacing profile; 1 is the standard timer.
+    let mut standard = auto_config(2, 48_000, 1_000, 0);
+    standard.base.default_dest_ip = IP.octets();
+    standard.reserved = [1, 0, 0, 0, 0, 0, 0];
+    let config = unsafe { super::config((&standard).cast()) }.unwrap();
+    assert_eq!(config.pacing, Pacing::Standard);
+    // Every other reserved byte still has to be zero.
     let mut reserved = auto_config(2, 48_000, 1_000, 0);
     reserved.base.default_dest_ip = IP.octets();
-    reserved.reserved = [1, 0, 0, 0, 0, 0, 0];
+    reserved.reserved = [0, 1, 0, 0, 0, 0, 0];
     assert!(unsafe { super::config((&reserved).cast()) }.is_none());
+    // An unknown pacing byte is rejected instead of silently spinning.
+    let mut unknown = auto_config(2, 48_000, 1_000, 0);
+    unknown.base.default_dest_ip = IP.octets();
+    unknown.reserved = [2, 0, 0, 0, 0, 0, 0];
+    assert!(unsafe { super::config((&unknown).cast()) }.is_none());
     // The two trailing bytes of the original layout are reserved as well.
     let mut trailing = auto_config(2, 48_000, 1_000, 0);
     trailing.base.default_dest_ip = IP.octets();
