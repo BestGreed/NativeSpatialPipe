@@ -665,11 +665,10 @@ impl Network {
                 let samples = run.config.timing.samples_per_packet();
                 let _ = writeln!(
                     io::stderr(),
-                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} pacing={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={}",
+                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={}",
                     pacer.timer(),
                     pacer.priority(),
                     run.config.timing.sample_rate(),
-                    run.config.pacing.label(),
                     run.config.timing.packet_time_us(),
                     samples,
                     c.packets,
@@ -687,6 +686,7 @@ impl Network {
                     pcm.nonzero_frames,
                     pcm.peak_abs,
                     pcm.nonzero_frames_total,
+                    run.config.pacing.label(),
                 );
                 let gm = status
                     .gm
