@@ -373,11 +373,17 @@ impl FollowerState {
             return Err("wrong_domain_or_self");
         }
         if let Body::Announce(announce) = msg.body {
-            // EXTENSION: ptpTimescale=0 (ARB) is
-            // accepted for frequency-only locking; the traceability flag is
-            // tracked separately. Malformed bodies are still rejected.
+            // Malformed bodies are still rejected.
             if event || announce.validate().is_err() || announce.clock_class == 255 {
                 return Err("invalid_announce");
+            }
+            if msg.flags & codec::PTP_TIMESCALE == 0 {
+                // ptpTimescale=0 (ARB) anchors the media clock to an arbitrary
+                // epoch. AES67 SDP cannot express that: ts-refclk plus
+                // mediaclk:direct=0 assert the shared PTP/TAI epoch, so
+                // accepting an ARB master would make the sender announce a
+                // clock reference it does not have. Reject it instead.
+                return Err("arb_timescale_unsupported");
             }
             if self.pin.is_some_and(|pin| pin != announce.grandmaster) {
                 return Err("wrong_grandmaster");
@@ -991,7 +997,12 @@ mod tests {
         let ip = Ipv4Addr::LOCALHOST;
         let config = follower_config(ip);
         let mut state = FollowerState::new(&config, PORT, TimestampMode::Software);
-        state.receive(message(MASTER, announce(GM), 0, 0, 1), ip, 0, false);
+        state.receive(
+            message(MASTER, announce(GM), 0, codec::PTP_TIMESCALE, 1),
+            ip,
+            0,
+            false,
+        );
         let error = state
             .accept(message(MASTER, Body::Sync, 1, 0, 0), ip, 10, true)
             .unwrap_err();
@@ -1011,7 +1022,12 @@ mod tests {
         let mut state = FollowerState::new(&config, PORT, TimestampMode::Software);
         // logMessageInterval 20 is about twelve days per announce. The cadence
         // is clamped to 8 s and the budget is max(configured 2 s, 5 x 8 s).
-        state.receive(message(MASTER, announce(GM), 0, 0, 20), ip, 0, false);
+        state.receive(
+            message(MASTER, announce(GM), 0, codec::PTP_TIMESCALE, 20),
+            ip,
+            0,
+            false,
+        );
         assert!(state.master.is_some());
         assert_eq!(state.diagnostics.announce_interval_ns, 8 * NS_PER_S);
         state.expire(39 * NS_PER_S);
@@ -1152,56 +1168,23 @@ mod tests {
     }
 
     #[test]
-    fn arb_announce_locks_frequency_only_and_reports_untraceable() {
-        // EXTENSION / DEVIATION: ptpTimescale=0 (ARB) is accepted for frequency lock, but the
-        // media clock epoch is then an arbitrary anchor, so time_traceable
-        // must stay false. AES67 section 5's shared TAI epoch is not met.
+    fn arb_announce_is_rejected_because_its_epoch_is_arbitrary() {
+        // ptpTimescale=0 (ARB) gives frequency only: the media clock epoch
+        // would be an arbitrary anchor, which AES67's SDP (ts-refclk +
+        // mediaclk:direct=0) cannot express. The follower therefore refuses
+        // the announce instead of announcing a lock it does not have.
         let ip = Ipv4Addr::LOCALHOST;
         let config = follower_config(ip);
         let mut state = FollowerState::new(&config, PORT, TimestampMode::Software);
-        let epoch = 1_881_000_000_000_000_000_i128;
-        for seq in 0..12 {
-            let x = i128::from(seq) * 130_000_000;
-            let t1 = epoch + x;
-            let tx = x + 100_000;
-            state.receive(message(MASTER, announce(GM), 0, 0, 1), ip, x, false);
-            state.receive(
-                message(MASTER, Body::FollowUp(t1), seq, 0, 0),
-                ip,
-                x + 50_000,
-                false,
-            );
-            state.receive(
-                message(MASTER, Body::Sync, seq, codec::TWO_STEP, 0),
-                ip,
-                x + 50_000,
-                true,
-            );
-            let req = state.request(tx, true).unwrap();
-            state.pending.as_mut().unwrap().sent_ns = Some(tx);
-            state.receive(
-                message(
-                    MASTER,
-                    Body::DelayResp {
-                        received_ns: t1 + 149_908,
-                        requester: PORT,
-                    },
-                    req.seq,
-                    0,
-                    0,
-                ),
-                ip,
-                x + 200_000,
-                false,
-            );
-            state.finish_exchange(x + 200_000);
+        // Three announces would be enough to follow a valid master; an ARB
+        // master is refused on the first one, so the follower never gets a
+        // master and never builds a media clock from an arbitrary epoch.
+        for seq in 0..3 {
+            let at = i128::from(seq) * 130_000_000;
+            state.receive(message(MASTER, announce(GM), seq, 0, 1), ip, at, false);
         }
-        assert_eq!(state.locked().unwrap().0, GM, "ARB announce still locks");
-        assert!(
-            !state.time_traceable(),
-            "ARB is frequency-only, no time sync"
-        );
-        assert!(!state.ptp_timescale(), "ptpTimescale=0");
+        assert!(state.master.is_none(), "ARB master must be rejected");
+        assert!(state.locked().is_none(), "ARB announce must not lock");
     }
 
     #[test]
@@ -1290,7 +1273,7 @@ mod tests {
     fn send_announce(runtime: &PtpRuntime, gm: ClockId, seq: u16) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = runtime.local_general_port().unwrap();
-        let msg = message(MASTER, announce(gm), seq, 0, 1);
+        let msg = message(MASTER, announce(gm), seq, codec::PTP_TIMESCALE, 1);
         let mut bytes = [0u8; 64];
         let wire = codec::encode(msg, &mut bytes);
         socket.send_to(wire, (Ipv4Addr::LOCALHOST, port)).unwrap();

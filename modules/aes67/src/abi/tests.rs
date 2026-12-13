@@ -272,6 +272,11 @@ fn udp_mock_v21_gm_drives_native_start_rtp_lease_loss_and_stop() {
 }
 
 fn check_udp_mock_gm(version: u8) {
+    // Holdover is opt-in and off by default: without a media clock the sender
+    // stops RTP immediately. This scenario drives the opt-in holdover window
+    // explicitly, so the "RTP pauses only when the window expires" sequence is
+    // still covered.
+    unsafe { std::env::set_var("NSP_AES67_HOLDOVER_MS", "1500") };
     let event = bind();
     let general = bind();
     let local_event = bind();

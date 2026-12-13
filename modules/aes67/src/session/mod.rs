@@ -514,11 +514,17 @@ impl Network {
             run.config.timing,
         );
         stream.version = 0;
+        // 0 (the default) means no holdover: losing the reference stops RTP in
+        // the same step, so the sender never transmits without a PTP-locked
+        // media clock. A positive value rides out a short reference hiccup on
+        // the last fit; the stream is free-running while that lasts, so the SAP
+        // refresh below is gated on a live clock and the announcement ages out
+        // instead of renewing a lock the sender no longer has.
         let holdover_ms = std::env::var("NSP_AES67_HOLDOVER_MS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
-            .filter(|ms| (1000..=3000).contains(ms))
-            .unwrap_or(2000);
+            .filter(|ms| *ms == 0 || (1000..=3000).contains(ms))
+            .unwrap_or(0);
         let holdover_ns = i128::from(holdover_ms) * NS_PER_MS;
         let diagnostic = std::env::var("NSP_AES67_PTP_DIAGNOSTICS").as_deref() == Ok("1");
         // Fixed budget: an override could put seconds of stale audio on the wire.
@@ -582,13 +588,22 @@ impl Network {
                 && clock.is_none()
                 && !planned
             {
-                // Keep RTP and SAP alive during holdover: the announcement is
-                // only withdrawn when RTP actually pauses (audit 2026-11-23,
-                // issue 3; RFC 2974 requires consistency with the media).
-                stream.holdover_until = Some(now + holdover_ns);
-                lock(&run.counters).locked = 0;
-                event(events, PTP_LOST, Failure::new(0));
-                log_transition = true;
+                if holdover_ns > 0 {
+                    // Opt-in holdover keeps RTP alive on the last accepted fit
+                    // for a short reference hiccup.
+                    stream.holdover_until = Some(now + holdover_ns);
+                    lock(&run.counters).locked = 0;
+                    event(events, PTP_LOST, Failure::new(0));
+                    log_transition = true;
+                } else {
+                    // Default: no media clock means no RTP. Stopping the stream
+                    // and withdrawing the announcement in the same step is what
+                    // keeps a free-running stream off the wire.
+                    self.deactivate(run, &mut stream, true);
+                    deadline = Instant::now() + run.config.lock_timeout;
+                    event(events, PTP_LOST, Failure::new(0));
+                    log_transition = true;
+                }
             }
             if stream.holdover_until.is_some_and(|until| now >= until) && clock.is_none() {
                 // No role fallback produced a media clock. Explicit slave mode
@@ -622,14 +637,16 @@ impl Network {
                 stream.last_fit = Some(fit);
                 self.update_clock(run, now, fit, media);
             }
-            // SAP follows the media: announce while there is a media clock and
-            // while RTP is still flowing in holdover. A role change raises the
-            // SDP version, so activate() withdraws the previous session hash
-            // and announces the new one (RFC 2974 section 3.2).
+            // SAP follows the media clock: refresh only while the sender is
+            // actually locked. In opt-in holdover the stream is free-running,
+            // so the previous announcement is left to age out rather than
+            // renewed as if the lock still held. A role change raises the SDP
+            // version, so activate() withdraws the previous session hash and
+            // announces the new one (RFC 2974 section 3.2).
             if now >= stream.next_sap
                 && !self.sap.is_empty()
                 && !stream.descriptions.is_empty()
-                && (clock.is_some() || stream.holdover_until.is_some())
+                && clock.is_some()
             {
                 self.announce(run, &stream.descriptions, false);
                 stream.next_sap = now
@@ -1223,6 +1240,7 @@ mod tests {
         assert!(descriptions_changed(&old, &[description(0x1111)]));
         assert!(descriptions_changed(&[], &[description(0x1111)]));
     }
+
 
     #[test]
     fn catch_up_budget_bounds_the_burst_in_time_not_slots() {
