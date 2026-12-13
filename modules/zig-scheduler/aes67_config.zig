@@ -18,6 +18,9 @@ pub const default_port: u16 = 5004;
 pub const default_payload_type: u8 = 96;
 /// Fixed safety ring, in milliseconds. Not user-tunable.
 pub const fixed_ring_ms: u16 = 30;
+/// Frames in one host block (output_stream.frames): 10 ms at 48 kHz. The
+/// start gate opens on a whole block.
+pub const block_frames: u32 = 480;
 pub const default_ptp_domain: u16 = 0;
 /// AES67 mandatory media rate; the renderer path does not resample.
 pub const fixed_sample_rate: u32 = 48_000;
@@ -387,10 +390,13 @@ pub fn prepare(file: File, channels: usize) !Prepared {
         .payload_type = file.payloadType,
         .src_interface_ip = source,
         .ptp_domain = file.ptpDomain,
-        // Latency is fixed, not user-tunable: one packet of prebuffer (only
-        // the silence/real-audio gate) and a 30 ms safety ring.
+        // Latency is fixed, not user-tunable: the gate opens on one host block
+        // (output_stream.frames = 480, 10 ms) and the session then holds
+        // consumption for four slots, which leaves 192 frames (4 ms) in the
+        // ring at every block boundary: a deliberate 4 ms on top of the block.
+        // The ring keeps 30 ms as the safety bound.
         .ring_ms = fixed_ring_ms,
-        .prebuffer_frames = samples,
+        .prebuffer_frames = block_frames,
         .channels = total,
         .flow_count = 1,
         .flows = [_]PreparedFlow{std.mem.zeroes(PreparedFlow)} ** max_flows,

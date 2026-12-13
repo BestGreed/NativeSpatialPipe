@@ -41,14 +41,16 @@ test "pacing defaults to the low-latency spin and maps to the ABI byte" {
     try std.testing.expectEqual(@as(u8, 1), cfg.Pacing.standard.toByte());
 }
 
-test "latency is fixed: one packet of prebuffer and a 30 ms safety ring" {
+test "latency is fixed: a whole block as the gate and a 30 ms safety ring" {
+    // The gate opens on one 480-frame host block; the session then holds
+    // consumption for four slots, which is the deliberate 4 ms on the wire.
     var file = multicastFile();
     const one_ms = try cfg.prepare(file, 16);
-    try std.testing.expectEqual(@as(u32, 48), one_ms.prebuffer_frames);
+    try std.testing.expectEqual(cfg.block_frames, one_ms.prebuffer_frames);
     try std.testing.expectEqual(@as(u16, 30), one_ms.ring_ms);
     file.ptimeUs = 4_000;
     const four_ms = try cfg.prepare(file, 2);
-    try std.testing.expectEqual(@as(u32, 192), four_ms.prebuffer_frames);
+    try std.testing.expectEqual(cfg.block_frames, four_ms.prebuffer_frames);
     try std.testing.expectEqual(@as(u16, 30), four_ms.ring_ms);
 }
 

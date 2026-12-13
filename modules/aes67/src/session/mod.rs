@@ -859,6 +859,7 @@ impl Network {
         stream.holdover_until = None;
         stream.last_fit = None;
         stream.prebuffered = false;
+        stream.consume_delay = 0;
     }
 
     fn update_clock(&self, run: &Run, now: i128, fit: ClockFit, media: MediaSource) {
@@ -920,8 +921,23 @@ impl Network {
         let len = samples * run.config.channels;
         let silent = {
             let mut audio = lock(&run.audio);
-            stream.prebuffered |= audio.ring.frames() >= run.config.prebuffer;
-            if stream.prebuffered {
+            // Open the gate on a full host block, then hold consumption for
+            // CONSUME_DELAY_SLOTS more slots. The producer delivers 480-frame
+            // (10 ms) blocks and consumption drains one packet per slot, so
+            // starting 4 ms after the block arrives leaves 192 frames (4 ms)
+            // in the ring at every block boundary: the level then runs 192-672
+            // frames instead of 0-480, i.e. the send path carries a deliberate
+            // 4 ms of cushion that jitter cannot eat and a clock servo can
+            // regulate against.
+            if !stream.prebuffered && audio.ring.frames() >= run.config.prebuffer {
+                stream.prebuffered = true;
+                stream.consume_delay = CONSUME_DELAY_SLOTS;
+            }
+            if stream.prebuffered && stream.consume_delay > 0 {
+                stream.consume_delay -= 1;
+                stream.samples[..len].fill(0.0);
+                true
+            } else if stream.prebuffered {
                 audio.ring.consume(&mut stream.samples[..len])
             } else {
                 stream.samples[..len].fill(0.0);
@@ -1030,6 +1046,12 @@ fn duration_ns(duration: Duration) -> i128 {
 fn stream_timestamp(run: &Run, slot: i128) -> u32 {
     run.config.timing.timestamp(slot)
 }
+/// Slots consumption is held back after the gate opens: 4 ms at 1 ms ptime.
+/// With 480-frame (10 ms) host blocks this leaves one 4 ms packet worth of
+/// audio in the ring at every block boundary (192 frames), so the working
+/// level is 192-672 frames and the send path carries a deliberate 4 ms.
+pub(crate) const CONSUME_DELAY_SLOTS: u32 = 4;
+
 const WAKE_BUCKET_US: u64 = 10;
 const WAKE_BUCKETS: usize = 1201; // 0-12 ms, with the last bucket including larger delays.
 
@@ -1153,6 +1175,9 @@ struct Stream {
     last_fit: Option<ClockFit>,
     grid: Grid,
     prebuffered: bool,
+    /// Slots still to skip before consumption starts: the 4 ms that turns a
+    /// gate into a working level (see CONSUME_DELAY_SLOTS).
+    consume_delay: u32,
     samples: Vec<f32>,
     descriptions: Vec<Description>,
     version: u64,
@@ -1170,6 +1195,7 @@ impl Stream {
             last_fit: None,
             grid: Grid::new(timing),
             prebuffered: false,
+            consume_delay: 0,
             samples: vec![0.0; channels * timing.samples_per_packet() as usize],
             descriptions: Vec::new(),
             version: 0,
@@ -1242,6 +1268,49 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn the_gate_plus_the_four_slot_delay_holds_192_to_672_frames() {
+        // Mirrors send_interval's gate: open on a full 480-frame block, hold
+        // consumption for CONSUME_DELAY_SLOTS slots, then drain one packet per
+        // slot. The steady-state level must sit between 192 and 672 frames.
+        use crate::rtp::ring::Ring;
+        let samples = 48usize;
+        let block = 480usize;
+        let mut ring = Ring::new(1440, 1);
+        let mut prebuffered = false;
+        let mut delay = 0u32;
+        let feed = vec![0.25f32; block];
+        let mut out = vec![0.0f32; samples];
+        let mut first = 0u64;
+        let mut low = usize::MAX;
+        let mut high = 0usize;
+        for slot in 0..400usize {
+            if slot % 10 == 0 {
+                assert!(ring.copy(first, &feed, 1, &[0]).is_some());
+                first += block as u64;
+                if slot >= 100 {
+                    // Peak is the level just after a block lands, before that
+                    // slot's packet is taken.
+                    high = high.max(ring.frames());
+                }
+            }
+            if !prebuffered && ring.frames() >= block {
+                prebuffered = true;
+                delay = CONSUME_DELAY_SLOTS;
+            }
+            if prebuffered && delay > 0 {
+                delay -= 1;
+            } else if prebuffered {
+                assert!(!ring.consume(&mut out), "the ring starved");
+            }
+            if slot >= 100 {
+                low = low.min(ring.frames());
+            }
+        }
+        assert_eq!(low, 192, "the 4 ms cushion is not held: {low}");
+        assert_eq!(high, 672, "the working level is wrong: {high}");
+    }
     #[test]
     fn catch_up_budget_bounds_the_burst_in_time_not_slots() {
         // 2 ms budget is two 1 ms slots.
