@@ -529,12 +529,12 @@
           "type": "integer",
           "enum": [1000, 4000],
           "default": 1000,
-          "description": "Packet time in microseconds: the 1 ms media profile (48 samples) or the optional 4 ms row (192 samples at 48 kHz), AES67-2023 Table 2. The 1440-byte RTP payload budget bounds each flow: at 4 ms with L24 (192 samples x 3 bytes) a flow carries at most two channels, so a wider layout is split into several flows or planned automatically from groupBase; an explicit flow over the budget is rejected with InvalidAes67FlowChannels."
+          "description": "Packet time: 1000 (1 ms, 48 samples) or 4000 (4 ms, 192 samples). Keep 1 ms unless the receiver cannot hold a 1 ms packet. At 4 ms with L24 a flow fits only two channels, so a wider layout needs more flows; an explicit flow over the payload budget is rejected."
         },
         "pacing": {
           "enum": ["lowLatency", "standard"],
           "default": "lowLatency",
-          "description": "Wake strategy for the RTP send grid. lowLatency spins on QPC through the whole packet interval: p99 wake lateness stays far below one packet time (about 50 us measured) at roughly one core per stream. standard waits on the high-resolution timer only: lowest CPU (about 0.2 core), wake lateness follows the OS timer granularity (about 0.5 ms typical, 1.2 ms p99 on Windows) so the receiver needs a larger playout buffer."
+          "description": "RTP send pacing. lowLatency: least jitter, one CPU core per output session (all its flows share it). standard: least CPU, but the receiver needs a larger playout buffer."
         },
         "codec": {
           "enum": ["L16", "L24"],
@@ -594,18 +594,18 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
-          "description": "Optional explicit flows. When omitted, groupBase derives the plan: for multicast, flow k uses group base + k on port 5004; for unicast, flow k uses base + 2k on the single destination. When present, 1-8 flows must carry contiguous channelOffset covering the layout exactly, with one unique destination per flow (two multicast flows may never share a group). Each flow carries 1-8 channels (16ch = 2 x 8ch; 16 is the product maximum), and the 1440-byte payload budget can lower that. Per-flow ports must be even and in 1024-65534.",
+          "description": "Optional explicit flows. Omitted: groupBase derives the plan (multicast: base + k on port 5004; unicast: base + 2k on one destination). Present: 1-8 flows with contiguous channelOffset covering the layout exactly, one unique destination each (two multicast flows may never share a group), 1-8 channels per flow (16ch = 2 x 8ch), and even ports in 1024-65534.",
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["destIp", "channels"],
             "properties": {
-              "destIp": {"type": "string", "description": "Explicit IPv4 unicast destination or class-D multicast group (224/4) of this flow. Required per flow: the sender rejects a flow without it; the web save path materializes the documented base+index allocation into the file before validation, so a saved config always shows every per-flow address."},
+              "destIp": {"type": "string", "description": "IPv4 destination of this flow: a unicast address or a multicast group. Required; a flow without a destination is rejected, and the web save path writes every per-flow address explicitly."},
               "port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 5004, "description": "UDP port of this flow. 0 selects the session basePort and the web save path materializes it. Multicast flows normally share basePort and differ by group; explicit rows may name another even port."},
               "channels": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Wire channels in this flow. AES67 media profile is 1-8 (sec 7.3 line 1556-1558); the 1440-byte payload budget can lower that. 16-channel layouts split as 2 x 8ch."},
               "channelOffset": {"type": "integer", "minimum": 0, "maximum": 15, "description": "First wire channel of this flow in the session-wide interleaved input (flow0=0, flow1=8 for 16ch)."},
               "payloadType": {"type": "integer", "minimum": 96, "maximum": 127, "description": "Omitted inherits the session-level payloadType."},
-              "srcInterfaceIp": {"type": "string", "default": "", "description": "Per-flow egress interface override (unicast IPv4). Empty inherits the session-level srcInterfaceIp; the save path materializes the inherited value so each flow's full destination tuple (group + port + source interface) is persisted per flow."}
+              "srcInterfaceIp": {"type": "string", "default": "", "description": "Per-flow egress interface. Empty inherits the session-level srcInterfaceIp."}
             }
           }
         },
@@ -613,11 +613,11 @@
           "type": ["array", "null"],
           "minItems": 2,
           "maxItems": 16,
-          "description": "Optional explicit wire-order permutation: transmitted channel k is renderer source channel channelMap[k]; omitted keeps the renderer source order. A reference example maps the 9.1.6 renderer order onto the 16ch container order (indices 6,7,2,3,8,9,4,5,0,1,10,11,14,15,12,13); that is an example, not a fixed layout policy. When present it must be a permutation of 0..channels-1.",
+          "description": "Optional wire order: transmitted channel k is renderer source channel channelMap[k]; omitted keeps renderer order. Must be a permutation of 0..channels-1.",
           "items": {"type": "integer", "minimum": 0, "maximum": 15}
         }
       },
-      "description": "AES67 RTP/L16/L24 transport only. Channel count, channel order and labels come from outputLayout and routing; no downmix happens here. The media rate is fixed at 48 kHz. The packet time is selectable between the 1 ms profile and the optional 4 ms row (ptimeUs); multicast TTL 32 and the per-session random SSRC are protocol-fixed and not configurable."
+      "description": "AES67 RTP output. The media rate is fixed at 48 kHz; channel count, order and labels come from outputLayout. Use ptimeUs and pacing to match the network and the receiver; TTL 32 and the per-session SSRC are fixed by the protocol."
     },
     "unifiedSlotProfile": {
       "enum": ["standard", "dtsxHtCompact"],

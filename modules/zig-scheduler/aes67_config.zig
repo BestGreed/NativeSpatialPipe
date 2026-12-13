@@ -38,7 +38,8 @@ pub const supported_packet_times_us = [_]u16{ 1_000, 4_000 };
 
 /// Wake strategy for the RTP send grid (playback.json `aes67.pacing`).
 /// lowLatency spins on QPC through the whole packet interval: p99 wake
-/// lateness stays far below one packet time at about one core per stream.
+/// lateness stays far below one packet time at the cost of one pinned core per
+/// output session - all of a session's flows are paced by the same thread.
 /// standard waits on the high-resolution timer only: lowest CPU, wake
 /// lateness follows the OS timer granularity (~0.5 ms typical, ~1.2 ms p99).
 pub const Pacing = enum {

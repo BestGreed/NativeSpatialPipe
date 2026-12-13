@@ -14,7 +14,7 @@ Pass `struct_size = sizeof(NspAes67Config)` (160 bytes). Two shorter prefixes ar
 - **144 bytes** (revision 2): the missing packet-time field defaults to 1 ms.
 - **120 bytes** (revision 1): defaults to 48 kHz, L24, 1 ms, port 5004, SAP group 224.2.127.254 and PTP follower.
 
-Byte 0 of the revision-2 reserved block selects the pacing profile: `0` spins on QPC through the whole packet interval (low-latency default: p99 wake lateness stays far below one packet time at roughly one core per stream), `1` waits on the high-resolution timer only (standard profile: lowest CPU, wake lateness follows the OS timer granularity, about 0.5 ms typical and 1.2 ms p99 on Windows). An unknown value is rejected. Every other reserved byte in revisions 1-3 must be zero. A non-zero byte marks a caller that still expects a removed feature, so `configure` rejects the configuration.
+Byte 0 of the revision-2 reserved block selects the pacing profile: `0` spins on QPC through the whole packet interval (low-latency default: p99 wake lateness stays far below one packet time, at the cost of one pinned core that the output session's flows share), `1` waits on the high-resolution timer only (standard profile: lowest CPU, wake lateness follows the OS timer granularity, about 0.5 ms typical and 1.2 ms p99 on Windows). An unknown value is rejected. Every other reserved byte in revisions 1-3 must be zero. A non-zero byte marks a caller that still expects a removed feature, so `configure` rejects the configuration.
 
 ### Stream settings
 

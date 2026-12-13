@@ -75,9 +75,10 @@ typedef struct NspAes67Config {
     /* 0 = L24, 1 = L16. */
     uint8_t bit_depth;
     /* reserved[0] = pacing profile: 0 spins on QPC through the whole packet
-     * interval (lowest jitter, about one core per stream), 1 waits on the
-     * high-resolution timer only (lowest CPU, jitter follows the OS timer).
-     * reserved[1..7] must be zero. */
+     * interval (lowest jitter; it pins one core, which the whole output session
+     * shares - every flow of the session is sent from that one thread), 1 waits
+     * on the high-resolution timer only (lowest CPU, jitter follows the OS
+     * timer). reserved[1..7] must be zero. */
     uint8_t reserved[7];
     /* Revision 3 reserved bytes (PTP topology, BMCA and GM datasets used to
      * live here). The sender is a follower only, so these bytes must be zero;

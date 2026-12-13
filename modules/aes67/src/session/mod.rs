@@ -70,7 +70,8 @@ pub struct Counters {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pacing {
     /// Whole-interval QPC spin: p99 wake lateness stays far below one packet
-    /// time at the cost of about one core per stream.
+    /// time at the cost of one pinned core. The core is per output session, not
+    /// per flow: all of a session's flows are sent from the same pacing thread.
     #[default]
     LowLatency,
     /// Waitable timer only, no spinning: minimal CPU, wake lateness follows
