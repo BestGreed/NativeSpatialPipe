@@ -111,6 +111,33 @@ impl Ring {
         out[available..].fill(0.0);
         available != out.len()
     }
+
+    /// Copies up to `frames` whole frames into the front of `out` without
+    /// moving the read cursor, and reports how many were copied.
+    ///
+    /// The sample-clock servo reads one packet plus the single extra frame a
+    /// linear interpolation needs, then advances the cursor by the whole frames
+    /// it actually consumed. Never allocates: `out` is the caller's scratch.
+    pub fn peek_frames(&self, frames: usize, out: &mut [f32]) -> usize {
+        let channels = self.channels;
+        if channels == 0 {
+            return 0;
+        }
+        let frames = frames.min(self.frames()).min(out.len() / channels);
+        for (dst, sample) in out[..frames * channels].iter_mut().zip(self.samples.iter()) {
+            *dst = *sample;
+        }
+        frames
+    }
+
+    /// Drops up to `frames` whole frames from the front of the ring and reports
+    /// how many were dropped. Like `skip`, this leaves the host frame cursor
+    /// alone: only `copy` may move it.
+    pub fn advance_frames(&mut self, frames: usize) -> usize {
+        let frames = frames.min(self.frames());
+        self.samples.drain(..frames * self.channels);
+        frames
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +304,28 @@ mod tests {
         let mut out = [9.0f32; 4];
         assert!(!ring.consume(&mut out));
         assert_eq!(out, [1.0, 1.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn peeking_does_not_consume_and_advancing_drops_whole_frames() {
+        let mut ring = Ring::new(8, 2);
+        ring.copy(0, &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0], 2, &[0, 1])
+            .unwrap();
+        // The servo reads a packet plus the neighbour frame, so a peek must
+        // never move the cursor and must stop at what is buffered.
+        let mut peeked = [9.0f32; 10];
+        assert_eq!(ring.peek_frames(3, &mut peeked), 3);
+        assert_eq!(peeked, [1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 9.0, 9.0, 9.0, 9.0]);
+        assert_eq!(ring.frames(), 3);
+        // Advancing drops whole frames only, and clamps at the buffered count.
+        assert_eq!(ring.advance_frames(1), 1);
+        assert_eq!(ring.frames(), 2);
+        let mut rest = [0.0f32; 4];
+        assert!(!ring.consume(&mut rest));
+        assert_eq!(rest, [2.0, 20.0, 3.0, 30.0]);
+        assert_eq!(ring.advance_frames(9), 0);
+        // The host cursor is untouched: the next block continues the timeline.
+        assert_eq!(ring.copy(3, &[4.0, 40.0], 2, &[0, 1]).unwrap().late, 0);
     }
 
     #[test]

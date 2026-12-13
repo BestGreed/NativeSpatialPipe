@@ -426,6 +426,21 @@ pub(crate) fn catch_up_slots(slot_period_ns: i128, budget_ns: i128) -> u32 {
 /// ptime under the previous 8-slot limit.
 const CATCH_UP_BUDGET_NS: i128 = 2_000_000;
 
+/// How far ahead of its own grid instant a packet is sent. The RTP timestamp,
+/// not the send instant, carries the sample position, so the lead spends no
+/// playout latency: it only moves each arrival earlier, which is exactly the
+/// headroom a late wake-up would otherwise eat. One slot is the natural bound,
+/// but one slot is not enough at 1 ms ptime -- the pacer wakes about 0.5 ms late
+/// typically and ~1.2 ms at p99 (see Pacing::Standard), so a 1 ms lead would
+/// cover the mean and miss the tail that turns into catch-up bursts. The 2 ms
+/// cap covers that tail at 1 ms ptime and is still half a slot at 4 ms.
+pub(crate) fn lead_ns(slot_period_ns: i128) -> i128 {
+    slot_period_ns.min(LEAD_NS_MAX)
+}
+
+/// Longest lead any ptime gets: two milliseconds.
+const LEAD_NS_MAX: i128 = 2_000_000;
+
 /// Spin budget for the final approach to a packet deadline. Windows rounds a
 /// relative waitable timer up by roughly the system timer tick (~0.5 ms on the
 /// target machines), which is larger than the 1 ms packet period. At 1 ms the
@@ -465,6 +480,7 @@ fn descriptions_changed(old: &[Description], new: &[Description]) -> bool {
             .ne(new.iter().map(|description| description.hash))
 }
 
+mod clock_servo;
 mod pacer;
 
 struct Network {
@@ -532,6 +548,10 @@ impl Network {
         let max_catch_up = catch_up_slots(run.config.timing.slot_period_ns(), CATCH_UP_BUDGET_NS);
         let pacer = pacer::Pacer::new();
         let slot_period_ns = run.config.timing.slot_period_ns();
+        // Every packet goes out up to this far ahead of its own grid instant, so
+        // a wake-up that is late still lands inside the slot instead of turning
+        // into a catch-up burst of already expired packets.
+        let lead = lead_ns(slot_period_ns);
         // Pacing profiles: lowLatency spins through the whole packet interval
         // (below one packet time the timer alone cannot hold p99), standard
         // sleeps on the high-resolution timer and spends no CPU spinning.
@@ -683,7 +703,7 @@ impl Network {
                 let samples = run.config.timing.samples_per_packet();
                 let _ = writeln!(
                     io::stderr(),
-                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={}",
+                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={} clock_ppm={:.2} clock_mean_frames={:.1} clock_windows={}",
                     pacer.timer(),
                     pacer.priority(),
                     run.config.timing.sample_rate(),
@@ -705,6 +725,9 @@ impl Network {
                     pcm.peak_abs,
                     pcm.nonzero_frames_total,
                     run.config.pacing.label(),
+                    stream.servo.ppm(),
+                    stream.servo.mean_frames(),
+                    stream.servo.windows(),
                 );
                 let gm = status
                     .gm
@@ -740,7 +763,10 @@ impl Network {
             if let Some(fit) = pacing_fit {
                 // Sample again after PTP processing and diagnostics. Deadline checks
                 // before blocking work would undercount lateness and add idle time.
-                let ptp_ns = fit.ptp_ns(self.ptp.now_ns());
+                // The lead is added here, not to the grid: the grid keeps the
+                // exact rational slots and the timestamps they produce, only the
+                // instant a slot is sent moves earlier.
+                let ptp_ns = fit.ptp_ns(self.ptp.now_ns()) + lead;
                 if let Some(batch) = stream.grid.due(ptp_ns, max_catch_up) {
                     stream.pacing.batch(&batch);
                     self.drop_backlog(run, &stream, batch.dropped);
@@ -753,7 +779,7 @@ impl Network {
                         )?;
                     }
                 }
-                let deadline = stream.grid.next_ns();
+                let deadline = stream.grid.next_ns() - lead;
                 let remaining = deadline - fit.ptp_ns(self.ptp.now_ns());
                 if !full_spin && remaining > spin_ns {
                     pacer.wait(Duration::from_nanos(
@@ -861,6 +887,9 @@ impl Network {
         stream.last_fit = None;
         stream.prebuffered = false;
         stream.consume_delay = 0;
+        // A new stream starts clean: no inherited correction, no partial
+        // measurement window, no carried phase.
+        stream.servo.reset();
     }
 
     fn update_clock(&self, run: &Run, now: i128, fit: ClockFit, media: MediaSource) {
@@ -939,7 +968,17 @@ impl Network {
                 stream.samples[..len].fill(0.0);
                 true
             } else if stream.prebuffered {
-                audio.ring.consume(&mut stream.samples[..len])
+                // The clock servo samples the level once per consumed slot,
+                // before draining it, and then drains a packet at its rate: the
+                // long-term consumption follows the host sample clock instead
+                // of the (drifting) PTP grid. It only ever runs inside the
+                // gate, and its output is bit-identical to a plain consume
+                // while the correction is zero.
+                let level = audio.ring.frames();
+                stream.servo.tick(level);
+                stream
+                    .servo
+                    .consume(&mut audio.ring, &mut stream.samples[..len])
             } else {
                 stream.samples[..len].fill(0.0);
                 true
@@ -1179,6 +1218,9 @@ struct Stream {
     /// Slots still to skip before consumption starts: the 4 ms that turns a
     /// gate into a working level (see CONSUME_DELAY_SLOTS).
     consume_delay: u32,
+    /// Media-clock lock: trims the frames drained per slot so the ring level
+    /// follows the host sample clock instead of drifting away from it.
+    servo: clock_servo::ClockServo,
     samples: Vec<f32>,
     descriptions: Vec<Description>,
     version: u64,
@@ -1197,6 +1239,11 @@ impl Stream {
             grid: Grid::new(timing),
             prebuffered: false,
             consume_delay: 0,
+            servo: clock_servo::ClockServo::new(
+                timing.samples_per_packet() as usize,
+                channels,
+                timing.sample_rate(),
+            ),
             samples: vec![0.0; channels * timing.samples_per_packet() as usize],
             descriptions: Vec::new(),
             version: 0,
@@ -1312,6 +1359,20 @@ mod tests {
         assert_eq!(low, 192, "the 4 ms cushion is not held: {low}");
         assert_eq!(high, 672, "the working level is wrong: {high}");
     }
+
+    #[test]
+    fn a_packet_goes_out_at_most_two_ms_before_its_slot() {
+        // 1 ms ptime: the slot itself is the bound, so a lead never reaches into
+        // the next slot and packets still leave in order.
+        assert_eq!(lead_ns(1_000_000), 1_000_000);
+        // 4 ms ptime: the 2 ms cap covers the ~1.2 ms p99 wake tail without
+        // moving audio a whole slot early for no gain.
+        assert_eq!(lead_ns(4_000_000), 2_000_000);
+        // Hostile or degenerate periods stay inside the cap and stay positive.
+        assert_eq!(lead_ns(10_000_000), 2_000_000);
+        assert_eq!(lead_ns(1), 1);
+    }
+
     #[test]
     fn catch_up_budget_bounds_the_burst_in_time_not_slots() {
         // 2 ms budget is two 1 ms slots.
