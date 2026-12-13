@@ -700,10 +700,11 @@ impl Network {
                 let pcm = stream.pcm.take();
                 let ring_frames = lock(&run.audio).ring.frames();
                 let metrics = &stream.pacing;
+                let latency = metrics.wake_latency();
                 let samples = run.config.timing.samples_per_packet();
                 let _ = writeln!(
                     io::stderr(),
-                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={} clock_ppm={:.2} clock_mean_frames={:.1} clock_windows={}",
+                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={} clock_ppm={:.2} clock_mean_frames={:.1} clock_windows={} wake_p50_us={} wake_p90_us={} wake_p95_us={} wake_p99_us={} wake_real_max_us={} wake_samples={}",
                     pacer.timer(),
                     pacer.priority(),
                     run.config.timing.sample_rate(),
@@ -715,7 +716,7 @@ impl Network {
                     metrics.caught_up_slots,
                     metrics.dropped_slots,
                     metrics.max_wake_late_us,
-                    metrics.p99_wake_late_us(),
+                    latency.p99_us,
                     c.dropped,
                     metrics.send_errors,
                     c.silent,
@@ -728,6 +729,12 @@ impl Network {
                     stream.servo.ppm(),
                     stream.servo.mean_frames(),
                     stream.servo.windows(),
+                    latency.p50_us,
+                    latency.p90_us,
+                    latency.p95_us,
+                    latency.p99_us,
+                    latency.real_max_us,
+                    latency.samples,
                 );
                 let gm = status
                     .gm
@@ -768,7 +775,7 @@ impl Network {
                 // instant a slot is sent moves earlier.
                 let ptp_ns = fit.ptp_ns(self.ptp.now_ns()) + lead;
                 if let Some(batch) = stream.grid.due(ptp_ns, max_catch_up) {
-                    stream.pacing.batch(&batch);
+                    stream.pacing.batch(&batch, lead);
                     self.drop_backlog(run, &stream, batch.dropped);
                     for slot in batch.slot_range() {
                         self.send_interval(
@@ -1101,8 +1108,28 @@ struct PacingMetrics {
     dropped_slots: u64,
     send_errors: u64,
     max_wake_late_us: u64,
-    wakes: u64,
+    /// Exact number of wake samples. The histogram sums to this and it is the
+    /// denominator of every percentile; kept exact so the line can say how much
+    /// the percentiles are worth.
+    samples: u64,
+    /// Exact signed maximum of the real RTP lateness (`wake_late_ns - lead`).
+    /// Negative while the packet leaves before its own deadline, which is the
+    /// normal case now that the grid is probed one lead early.
+    max_real_late_ns: i128,
     histogram: [u64; WAKE_BUCKETS],
+}
+
+/// One diagnostics-line snapshot of the wake-latency distribution. Built only
+/// when the line is printed: the percentiles walk the histogram there, once a
+/// second, and never on the per-slot path.
+struct WakeLatency {
+    p50_us: u64,
+    p90_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    /// Exact maximum real lateness in µs, signed (see `max_real_late_ns`).
+    real_max_us: i64,
+    samples: u64,
 }
 
 impl PacingMetrics {
@@ -1113,32 +1140,65 @@ impl PacingMetrics {
             dropped_slots: 0,
             send_errors: 0,
             max_wake_late_us: 0,
-            wakes: 0,
+            samples: 0,
+            max_real_late_ns: i128::MIN,
             histogram: [0; WAKE_BUCKETS],
         }
     }
 
-    fn batch(&mut self, batch: &rtp::Batch) {
+    /// Record one wake-up. `lead` is how far ahead of its own grid instant the
+    /// slot is sent (see `lead_ns`): the grid is probed at `ptp_ns + lead`, so
+    /// the reported wake lateness is measured against that earlier target and
+    /// the real lateness against the RTP deadline is it minus `lead`.
+    fn batch(&mut self, batch: &rtp::Batch, lead: i128) {
         self.due_slots += u64::from(batch.slots) + batch.dropped;
         self.caught_up_slots += u64::from(batch.slots - 1);
         self.dropped_slots += batch.dropped;
-        let late_us = batch.wake_late_ns.div_euclid(1000) as u64;
+        // Integer casts truncate, so the old `wake_late_ns as u64` turned a
+        // negative value into about 1.8e19 and poisoned the maximum and the
+        // tail bucket. The grid only reports a slot that is already due, so
+        // today the value is non-negative; saturate at 0 anyway so a future
+        // early-wake path cannot corrupt the metric silently.
+        let late_us = batch
+            .wake_late_ns
+            .div_euclid(1000)
+            .clamp(0, i128::from(u64::MAX)) as u64;
         self.max_wake_late_us = self.max_wake_late_us.max(late_us);
         let bin = late_us
             .div_ceil(WAKE_BUCKET_US)
             .min((WAKE_BUCKETS - 1) as u64) as usize;
         self.histogram[bin] += 1;
-        self.wakes += 1;
+        self.samples += 1;
+        let real_late_ns = batch.wake_late_ns - lead;
+        self.max_real_late_ns = self.max_real_late_ns.max(real_late_ns);
     }
 
-    fn p99_wake_late_us(&self) -> u64 {
-        if self.wakes == 0 {
+    fn wake_latency(&self) -> WakeLatency {
+        WakeLatency {
+            p50_us: self.percentile_wake_late_us(50),
+            p90_us: self.percentile_wake_late_us(90),
+            p95_us: self.percentile_wake_late_us(95),
+            p99_us: self.percentile_wake_late_us(99),
+            real_max_us: self.real_max_wake_late_us(),
+            samples: self.samples,
+        }
+    }
+
+    /// Nearest-rank percentile of the wake lateness, as an upper bound.
+    ///
+    /// The histogram keeps counts per 10 µs bucket and no samples, so the best
+    /// a bucket can say is its upper edge: bucket `i` holds
+    /// `((i-1)*10, i*10] µs` and reports `i * WAKE_BUCKET_US`, at or above every
+    /// sample in it. The last bucket catches everything past 12 ms and has no
+    /// usable edge, so it reports the exact (truncated) maximum instead.
+    fn percentile_wake_late_us(&self, percent: u64) -> u64 {
+        if self.samples == 0 {
             return 0;
         }
-        let rank = self.wakes - self.wakes / 100;
-        let mut seen = 0;
+        let rank = (u128::from(self.samples) * u128::from(percent)).div_ceil(100);
+        let mut seen = 0u128;
         for (i, count) in self.histogram.iter().enumerate() {
-            seen += count;
+            seen += u128::from(*count);
             if seen >= rank {
                 return if i == WAKE_BUCKETS - 1 {
                     self.max_wake_late_us
@@ -1147,7 +1207,16 @@ impl PacingMetrics {
                 };
             }
         }
-        unreachable!("histogram count tracks the number of wakes");
+        unreachable!("histogram count tracks the number of samples");
+    }
+
+    /// Truncation toward zero on an early packet keeps every reported wake
+    /// number an upper bound of how late the sender effectively was.
+    fn real_max_wake_late_us(&self) -> i64 {
+        if self.samples == 0 {
+            return 0;
+        }
+        (self.max_real_late_ns / 1000).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
 
@@ -1298,6 +1367,15 @@ mod tests {
         }
     }
 
+    fn wake_batch(wake_late_ns: i128) -> rtp::Batch {
+        rtp::Batch {
+            first_slot: 0,
+            slots: 1,
+            dropped: 0,
+            wake_late_ns,
+        }
+    }
+
 
     #[test]
     fn sdp_version_is_a_pure_function_of_the_rendered_content() {
@@ -1435,6 +1513,84 @@ mod tests {
         assert_eq!(window.nonzero_frames, 0);
         assert_eq!(window.peak_abs, 0.0);
         assert_eq!(window.nonzero_frames_total, 2);
+    }
+
+    #[test]
+    fn percentiles_from_a_synthetic_histogram_are_bucket_upper_bounds() {
+        // 90 wakes at 105 µs land in bucket 11 (edge 110 µs) and 10 at 995 µs in
+        // bucket 100 (edge 1000 µs). A bucket edge is the tightest bound the
+        // histogram can give, so p50/p90 report 110 µs for samples that were
+        // 105 µs late, and p95/p99 are clamped to the exact maximum.
+        let mut metrics = PacingMetrics::new();
+        for _ in 0..90 {
+            metrics.batch(&wake_batch(105_000), 0);
+        }
+        for _ in 0..10 {
+            metrics.batch(&wake_batch(995_000), 0);
+        }
+        let latency = metrics.wake_latency();
+        assert_eq!(latency.samples, 100, "the sample count is exact");
+        assert_eq!(latency.p50_us, 110);
+        assert_eq!(latency.p90_us, 110);
+        assert_eq!(latency.p95_us, 995);
+        assert_eq!(latency.p99_us, 995);
+        assert_eq!(metrics.percentile_wake_late_us(50), 110);
+        assert!(latency.p50_us >= 105, "a bucket edge is an upper bound");
+        assert_eq!(latency.real_max_us, 995, "a zero lead keeps the wake lateness");
+    }
+
+    #[test]
+    fn an_empty_histogram_reports_zero_samples_and_zero_percentiles() {
+        let metrics = PacingMetrics::new();
+        let latency = metrics.wake_latency();
+        assert_eq!(latency.samples, 0);
+        assert_eq!(
+            (latency.p50_us, latency.p90_us, latency.p95_us, latency.p99_us),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(latency.real_max_us, 0, "no sample means no maximum");
+        assert_eq!(metrics.max_wake_late_us, 0);
+    }
+
+    #[test]
+    fn a_negative_wake_late_ns_does_not_wrap_max_wake_late_us() {
+        // The grid only reports a slot that is already due, so a negative wake
+        // lateness cannot happen today. An int-to-int cast would still truncate it
+        // to about 1.8e19 and poison the maximum and the tail bucket.
+        let mut metrics = PacingMetrics::new();
+        metrics.batch(&wake_batch(-1_499), 0);
+        assert_eq!(metrics.max_wake_late_us, 0, "a negative value saturates at 0");
+        assert_eq!(metrics.histogram[0], 1, "it still counts as a sample");
+        assert_eq!(metrics.wake_latency().samples, 1);
+        assert_eq!(
+            metrics.real_max_wake_late_us(),
+            -1,
+            "the exact signed maximum survives"
+        );
+    }
+
+    #[test]
+    fn real_lateness_is_the_wake_lateness_minus_the_lead() {
+        // The pacer probes the grid at ptp_ns + lead, so a wake that lands on the
+        // shifted deadline reports zero lateness while the packet actually left a
+        // whole lead early.
+        let lead = 2_000_000;
+        let mut on_time = PacingMetrics::new();
+        on_time.batch(&wake_batch(0), lead);
+        assert_eq!(on_time.real_max_wake_late_us(), -2_000);
+        // 500 µs before the real deadline is still early, hence negative.
+        let mut early = PacingMetrics::new();
+        early.batch(&wake_batch(1_500_000), lead);
+        assert_eq!(early.real_max_wake_late_us(), -500);
+        // The maximum is signed and exact, not the last sample taken.
+        let mut mixed = PacingMetrics::new();
+        mixed.batch(&wake_batch(1_500_000), lead);
+        mixed.batch(&wake_batch(2_500_000), lead);
+        mixed.batch(&wake_batch(2_400_000), lead);
+        assert_eq!(mixed.real_max_wake_late_us(), 500);
+        assert_eq!(mixed.wake_latency().real_max_us, 500);
+        // The old non-negative fields keep their old, lead-shifted meaning.
+        assert_eq!(mixed.max_wake_late_us, 2_500);
     }
 
     #[test]
