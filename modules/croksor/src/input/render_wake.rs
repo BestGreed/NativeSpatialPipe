@@ -3,11 +3,184 @@
 use std::{
     ffi::c_void,
     ptr::null_mut,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}},
     time::{Duration, Instant},
 };
 
 type Handle = *mut c_void;
+
+/// Fixed measurement window for deadline overruns: 60 s split into 100
+/// sub-windows of 600 ms. Each sub-window keeps only its largest sample, so the
+/// whole distribution costs 100 atomics instead of a sample buffer or a
+/// histogram.
+///
+/// Why the k-th largest of the sub-window maxima is a percentile: a sub-window
+/// maximum is always >= any sample inside that sub-window, so the k-th largest
+/// maximum bounds the true k-th largest sample from above. The estimate is
+/// therefore conservative: it can overstate, never understate.
+const LATENCY_SUBWINDOWS: usize = 100;
+const LATENCY_SUBWINDOW_NS: u64 = 600_000_000;
+/// p99 drops the single largest maximum (1 % of 100 sub-windows) and p95 drops
+/// the five largest (5 %): p99 is the 2nd largest, p95 the 6th largest.
+const LATENCY_P99_DROP: usize = 1;
+const LATENCY_P95_DROP: usize = 5;
+
+/// One diagnostics snapshot of the deadline-overrun distribution. Built only by
+/// `stats()`; the reader sorts a stack copy of the sub-window maxima.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverrunDistribution {
+    pub(crate) p95_us: u64,
+    pub(crate) p99_us: u64,
+    /// Exact lifetime maximum in µs (rounded up), not limited to the window.
+    pub(crate) max_us: u64,
+    /// Measured deadline wakes included in the distribution, including on-time
+    /// wakes: the denominator every percentile is worth.
+    pub(crate) samples: u64,
+    pub(crate) estimator: LatencyEstimator,
+}
+
+/// Which statistic the two percentiles actually are (never silently switch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LatencyEstimator {
+    /// Window not filled: the percentiles fall back to the exact lifetime max.
+    #[default]
+    Max,
+    /// 100 sub-window maxima: p99 = 2nd largest, p95 = 6th largest.
+    P95Subwindow,
+}
+
+impl LatencyEstimator {
+    /// Machine-readable name for the diagnostics line / JSON (`estimator=`).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::P95Subwindow => "p95_subwindow",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// 60 s rolling window of deadline overruns, one single writer (the render
+/// thread) and any number of readers.
+///
+/// The writer never takes a lock, never allocates and never loops: one atomic
+/// stamp compare per wake plus `fetch_max`/`fetch_add`/`store`. Rotation is
+/// implicit in the stamp: a slot belongs to the newest sub-window index
+/// (`elapsed_ns / 600 ms`) it recorded, and a mismatching index is the only
+/// reset, so there is no clear pass a reader could observe half-done.
+struct OverrunWindow {
+    /// Largest overrun of the slot's current sub-window, in µs (rounded up).
+    overrun_us: [AtomicU64; LATENCY_SUBWINDOWS],
+    /// Sub-window index that `overrun_us[slot]`/`overrun_slots[slot]` belong
+    /// to; `u64::MAX` until the slot is used for the first time.
+    overrun_stamp: [AtomicU64; LATENCY_SUBWINDOWS],
+    /// Samples recorded in the slot's current sub-window.
+    overrun_slots: [AtomicU64; LATENCY_SUBWINDOWS],
+    /// Lifetime sample count, monotonic.
+    overrun_samples: AtomicU64,
+}
+
+impl Default for OverrunWindow {
+    fn default() -> Self {
+        Self {
+            overrun_us: std::array::from_fn(|_| AtomicU64::new(0)),
+            overrun_stamp: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+            overrun_slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            overrun_samples: AtomicU64::new(0),
+        }
+    }
+}
+
+impl OverrunWindow {
+    /// Record one measured deadline wake. `elapsed_ns` is monotonic time since
+    /// the wake object was built; `overrun_ns` is how far past the absolute
+    /// deadline the thread woke (0 when on time or early).
+    fn record(&self, elapsed_ns: u64, overrun_ns: u64) {
+        // Round up: these numbers are upper bounds on lateness, so a 1 ns
+        // overrun must not report as 0 µs.
+        let overrun_us = overrun_ns.div_ceil(1_000);
+        let index = elapsed_ns / LATENCY_SUBWINDOW_NS;
+        let slot = (index % LATENCY_SUBWINDOWS as u64) as usize;
+        if self.overrun_stamp[slot].load(Relaxed) == index {
+            self.overrun_us[slot].fetch_max(overrun_us, Relaxed);
+            self.overrun_slots[slot].fetch_add(1, Relaxed);
+        } else {
+            // First sample of a new generation (the previous maximum in this
+            // slot is one full window old): a plain store is enough because
+            // this is the only writer, and the stamp is published last so a
+            // reader that sees it also sees the value and count above it.
+            self.overrun_us[slot].store(overrun_us, Relaxed);
+            self.overrun_slots[slot].store(1, Relaxed);
+            self.overrun_stamp[slot].store(index, Release);
+        }
+        self.overrun_samples.fetch_add(1, Relaxed);
+    }
+
+    /// Read the 100 sub-window maxima and derive the percentiles. The window is
+    /// "filled" only when every slot holds a sample from the last 60 s; until
+    /// then (and after a gap longer than the window) it degrades to the exact
+    /// lifetime maximum instead of presenting a percentile it cannot support.
+    fn snapshot(&self, now_ns: u64, lifetime_max_ns: u64) -> OverrunDistribution {
+        let now_index = now_ns / LATENCY_SUBWINDOW_NS;
+        let mut maxima = [0u64; LATENCY_SUBWINDOWS];
+        let mut filled = true;
+        for (slot, entry) in maxima.iter_mut().enumerate() {
+            // Stamp first (Acquire) so the value/count belong to the
+            // generation it names.
+            let stamp = self.overrun_stamp[slot].load(Acquire);
+            let overrun_us = self.overrun_us[slot].load(Relaxed);
+            let samples = self.overrun_slots[slot].load(Relaxed);
+            if stamp == u64::MAX
+                || stamp > now_index
+                || now_index - stamp >= LATENCY_SUBWINDOWS as u64
+                || samples == 0
+            {
+                filled = false;
+                continue;
+            }
+            *entry = overrun_us;
+        }
+        overrun_distribution(
+            &maxima,
+            self.overrun_samples.load(Relaxed),
+            lifetime_max_ns.div_ceil(1_000),
+            filled,
+        )
+    }
+}
+
+/// Pure percentile step, kept separate so the unit tests pin the documented
+/// order statistics without any OS wait (the reader sorts a 100-entry copy).
+fn overrun_distribution(
+    maxima_us: &[u64; LATENCY_SUBWINDOWS],
+    samples: u64,
+    lifetime_max_us: u64,
+    filled: bool,
+) -> OverrunDistribution {
+    if !filled {
+        // Too few samples / a sub-window without data: say `max` and report
+        // the exact lifetime maximum, never a percentile the window cannot
+        // support.
+        return OverrunDistribution {
+            p95_us: lifetime_max_us,
+            p99_us: lifetime_max_us,
+            max_us: lifetime_max_us,
+            samples,
+            estimator: LatencyEstimator::Max,
+        };
+    }
+    let mut sorted = *maxima_us;
+    sorted.sort_unstable();
+    OverrunDistribution {
+        // p99 = 2nd largest, p95 = 6th largest of the 100 sub-window maxima.
+        p95_us: sorted[LATENCY_SUBWINDOWS - 1 - LATENCY_P95_DROP],
+        p99_us: sorted[LATENCY_SUBWINDOWS - 1 - LATENCY_P99_DROP],
+        // The lifetime maximum is the exact Pmax and upper-bounds any window
+        // maximum; it is what the degraded branch reports as well.
+        max_us: lifetime_max_us,
+        samples,
+        estimator: LatencyEstimator::P95Subwindow,
+    }
+}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateEventW(attributes: Handle, manual: i32, initial: i32, name: *const u16) -> Handle;
@@ -25,6 +198,9 @@ pub(crate) struct RenderWake {
     timer_mode: &'static str,
     high_resolution_create_error: u32,
     standard_create_error: u32,
+    /// Monotonic origin of the latency sub-window stamps. `Instant` is QPC on
+    /// Windows, so a wall-clock adjustment cannot move a sub-window boundary.
+    origin: Instant,
     diagnostics: Diagnostics,
 }
 
@@ -45,6 +221,7 @@ struct Diagnostics {
     deadline_wakes: AtomicU64,
     deadline_overrun_ns_total: AtomicU64,
     deadline_overrun_ns_max: AtomicU64,
+    overrun: OverrunWindow,
 }
 
 /// A best-effort atomic snapshot; timer_mode describes creation, while
@@ -71,6 +248,18 @@ pub(crate) struct RenderWakeStats {
     pub(crate) deadline_wakes: u64,
     pub(crate) deadline_overrun_ns_total: u64,
     pub(crate) deadline_overrun_ns_max: u64,
+    /// 60 s sub-window p95/p99 of the same overruns, in µs. Both fall back to
+    /// `deadline_overrun_us_max` when `deadline_overrun_estimator` is "max".
+    pub(crate) deadline_overrun_p95_us: u64,
+    pub(crate) deadline_overrun_p99_us: u64,
+    /// Exact lifetime maximum in µs (rounded up), same samples as
+    /// `deadline_overrun_ns_max`.
+    pub(crate) deadline_overrun_us_max: u64,
+    /// Number of deadline wakes the distribution measured, including on-time
+    /// wakes; the denominator the percentiles are worth.
+    pub(crate) deadline_overrun_samples: u64,
+    /// "p95_subwindow" when the 60 s window is complete, "max" when degraded.
+    pub(crate) deadline_overrun_estimator: &'static str,
 }
 
 fn last_error() -> u32 {
@@ -112,6 +301,7 @@ impl RenderWake {
             timer_mode,
             high_resolution_create_error,
             standard_create_error,
+            origin: Instant::now(),
             diagnostics: Diagnostics::default(),
         })
     }
@@ -128,6 +318,9 @@ impl RenderWake {
 
     pub(crate) fn stats(&self) -> RenderWakeStats {
         let d = &self.diagnostics;
+        let elapsed_ns = self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let overrun_max_ns = d.deadline_overrun_ns_max.load(Relaxed);
+        let distribution = d.overrun.snapshot(elapsed_ns, overrun_max_ns);
         RenderWakeStats {
             timer_mode: self.timer_mode,
             high_resolution_create_error: self.high_resolution_create_error,
@@ -146,7 +339,12 @@ impl RenderWake {
             last_notify_error: d.last_notify_error.load(Relaxed) as u32,
             deadline_wakes: d.deadline_wakes.load(Relaxed),
             deadline_overrun_ns_total: d.deadline_overrun_ns_total.load(Relaxed),
-            deadline_overrun_ns_max: d.deadline_overrun_ns_max.load(Relaxed),
+            deadline_overrun_ns_max: overrun_max_ns,
+            deadline_overrun_p95_us: distribution.p95_us,
+            deadline_overrun_p99_us: distribution.p99_us,
+            deadline_overrun_us_max: distribution.max_us,
+            deadline_overrun_samples: distribution.samples,
+            deadline_overrun_estimator: distribution.estimator.as_str(),
         }
     }
 
@@ -204,7 +402,9 @@ impl RenderWake {
     fn complete_wait(&self, result: u32, timer_wait: bool, deadline: Option<Instant>) -> Result<(), u32> {
         // Read last-error immediately, before another operation could replace it.
         let error = (result == u32::MAX).then(last_error);
-        let overrun = deadline.map(|deadline| Instant::now().saturating_duration_since(deadline));
+        // One clock read for both the overrun and the sub-window stamp.
+        let now = Instant::now();
+        let overrun = deadline.map(|deadline| now.saturating_duration_since(deadline));
         let d = &self.diagnostics;
         d.last_wait_result.store(result as u64, Relaxed);
         match result {
@@ -219,12 +419,19 @@ impl RenderWake {
             }
         }
         if let Some(overrun) = overrun {
-            let overrun = overrun.as_nanos().min(u64::MAX as u128) as u64;
-            if overrun > 0 {
+            let overrun_ns = overrun.as_nanos().min(u64::MAX as u128) as u64;
+            if overrun_ns > 0 {
                 d.deadline_wakes.fetch_add(1, Relaxed);
-                d.deadline_overrun_ns_total.fetch_add(overrun, Relaxed);
-                d.deadline_overrun_ns_max.fetch_max(overrun, Relaxed);
+                d.deadline_overrun_ns_total.fetch_add(overrun_ns, Relaxed);
+                d.deadline_overrun_ns_max.fetch_max(overrun_ns, Relaxed);
             }
+            // The distribution counts every deadline-bound wake, including
+            // exact on-time ones: percentiles drawn only from late wakes would
+            // answer "how late when late" instead of "how late does the render
+            // thread wake". The legacy counters above keep their late-only
+            // meaning.
+            let elapsed_ns = now.saturating_duration_since(self.origin).as_nanos().min(u64::MAX as u128) as u64;
+            d.overrun.record(elapsed_ns, overrun_ns);
         }
         Ok(())
     }
@@ -297,5 +504,132 @@ mod tests {
         assert_eq!(stats.deadline_wakes, 1);
         assert!(stats.deadline_overrun_ns_total >= 2_000_000);
         assert_eq!(stats.deadline_overrun_ns_total, stats.deadline_overrun_ns_max);
+        // The distribution also records the same wake; one sample cannot fill
+        // the 60 s window, so it degrades to the exact maximum and says so.
+        assert_eq!(stats.deadline_overrun_samples, 1);
+        assert_eq!(stats.deadline_overrun_estimator, "max");
+        assert_eq!(
+            stats.deadline_overrun_us_max,
+            stats.deadline_overrun_ns_max.div_ceil(1_000)
+        );
+        assert_eq!(stats.deadline_overrun_p95_us, stats.deadline_overrun_us_max);
+        assert_eq!(stats.deadline_overrun_p99_us, stats.deadline_overrun_us_max);
+    }
+
+    #[test]
+    fn on_time_deadline_wakes_count_as_distribution_samples() {
+        let wake = RenderWake::new().unwrap();
+        // A timer wake whose deadline is still in the future: no late-wake
+        // counter moves, but the wake is a real latency sample (0 µs overrun).
+        wake.complete_wait(1, true, Some(Instant::now() + Duration::from_millis(50)))
+            .unwrap();
+        let stats = wake.stats();
+        assert_eq!(stats.deadline_wakes, 0);
+        assert_eq!(stats.deadline_overrun_ns_total, 0);
+        assert_eq!(stats.deadline_overrun_ns_max, 0);
+        assert_eq!(stats.deadline_overrun_samples, 1);
+        assert_eq!(stats.deadline_overrun_us_max, 0);
+        assert_eq!(stats.deadline_overrun_estimator, "max");
+    }
+
+    #[test]
+    fn subwindow_order_statistics_are_the_documented_percentiles() {
+        // 100 sub-window maxima 1..=100 in descending order: the 6th largest
+        // (95) is p95, the 2nd largest (99) is p99, the largest is the max.
+        let mut maxima = [0u64; LATENCY_SUBWINDOWS];
+        for (slot, value) in maxima.iter_mut().enumerate() {
+            *value = (LATENCY_SUBWINDOWS - slot) as u64;
+        }
+        let distribution = overrun_distribution(&maxima, 1_234, 100, true);
+        assert_eq!(distribution.p95_us, 95);
+        assert_eq!(distribution.p99_us, 99);
+        assert_eq!(distribution.max_us, 100);
+        assert_eq!(distribution.samples, 1_234);
+        assert_eq!(distribution.estimator, LatencyEstimator::P95Subwindow);
+        assert_eq!(distribution.estimator.as_str(), "p95_subwindow");
+    }
+
+    #[test]
+    fn a_single_subwindow_outlier_moves_only_the_maximum() {
+        // 99 sub-windows at 5 µs and one at 10 ms: both order statistics drop
+        // the outlier, only the exact maximum keeps it.
+        let mut maxima = [5u64; LATENCY_SUBWINDOWS];
+        maxima[37] = 10_000;
+        let distribution = overrun_distribution(&maxima, 500, 10_000, true);
+        assert_eq!(distribution.p95_us, 5, "p95 drops the top 5 sub-windows");
+        assert_eq!(distribution.p99_us, 5, "p99 drops the top 1 sub-window");
+        assert_eq!(distribution.max_us, 10_000, "the exact maximum still sees it");
+    }
+
+    #[test]
+    fn an_unfilled_window_reports_the_lifetime_maximum() {
+        let maxima = [7u64; LATENCY_SUBWINDOWS];
+        let distribution = overrun_distribution(&maxima, 9, 42, false);
+        assert_eq!(
+            (distribution.p95_us, distribution.p99_us, distribution.max_us),
+            (42, 42, 42)
+        );
+        assert_eq!(distribution.samples, 9);
+        assert_eq!(distribution.estimator, LatencyEstimator::Max);
+        assert_eq!(distribution.estimator.as_str(), "max");
+    }
+
+    #[test]
+    fn overrun_window_keeps_one_maximum_per_600ms_slot() {
+        let window = OverrunWindow::default();
+        // Every sub-window carries a small and a larger sample: the larger one
+        // must win the fetch_max and the slot must count both.
+        for index in 0..LATENCY_SUBWINDOWS as u64 {
+            let base = index * LATENCY_SUBWINDOW_NS + 1_000;
+            window.record(base, 1_000); // 1 µs
+            window.record(base + 1_000, (9 + index) * 1_000); // 9..=108 µs
+        }
+        // Snapshot inside sub-window 99: index 0 is not yet a full window old.
+        let now_ns = (LATENCY_SUBWINDOWS as u64 - 1) * LATENCY_SUBWINDOW_NS + 1;
+        let distribution = window.snapshot(now_ns, (9 + 99) * 1_000);
+        assert_eq!(distribution.samples, 200);
+        assert_eq!(distribution.estimator, LatencyEstimator::P95Subwindow);
+        assert_eq!(distribution.max_us, 108);
+        // Sorted maxima are 9..=108 µs: p99 = 2nd largest = 107, p95 = 6th
+        // largest = 103.
+        assert_eq!(distribution.p99_us, 107);
+        assert_eq!(distribution.p95_us, 103);
+    }
+
+    #[test]
+    fn a_subwindow_without_samples_degrades_the_estimate() {
+        let window = OverrunWindow::default();
+        for index in 0..LATENCY_SUBWINDOWS as u64 {
+            if index == 50 {
+                continue;
+            }
+            window.record(index * LATENCY_SUBWINDOW_NS + 1, (index + 1) * 1_000);
+        }
+        let now_ns = (LATENCY_SUBWINDOWS as u64 - 1) * LATENCY_SUBWINDOW_NS + 1;
+        let distribution = window.snapshot(now_ns, 100 * 1_000);
+        assert_eq!(distribution.estimator, LatencyEstimator::Max);
+        assert_eq!(distribution.p95_us, 100);
+        assert_eq!(distribution.p99_us, 100);
+        assert_eq!(distribution.max_us, 100);
+        assert_eq!(distribution.samples, LATENCY_SUBWINDOWS as u64 - 1);
+    }
+
+    #[test]
+    fn overrun_window_resets_a_slot_after_one_full_window() {
+        let window = OverrunWindow::default();
+        for index in 0..LATENCY_SUBWINDOWS as u64 {
+            window.record(index * LATENCY_SUBWINDOW_NS + 1, (index + 1) * 1_000);
+        }
+        // One full window later slot 0 belongs to sub-window 100 again; the
+        // oldest maximum (1 µs) must not survive into the new generation.
+        window.record(100 * LATENCY_SUBWINDOW_NS + 1, 500_000); // 500 µs
+        let distribution = window.snapshot(100 * LATENCY_SUBWINDOW_NS + 2, 500_000);
+        assert_eq!(distribution.samples, 101);
+        assert_eq!(distribution.estimator, LatencyEstimator::P95Subwindow);
+        // Sorted maxima: 2..=100 µs plus the 500 µs outlier -> p99 = 100,
+        // p95 = 96, and only the exact maximum reports 500.
+        assert_eq!(distribution.p95_us, 96);
+        assert_eq!(distribution.p99_us, 100);
+        assert_eq!(distribution.max_us, 500);
     }
 }

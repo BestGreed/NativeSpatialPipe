@@ -729,6 +729,27 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         }
         c.Sleep(100);
     }
+    // NSP_AES67_PTP_DIAGNOSTICS=1 adds the render and PCM capture latency
+    // percentiles next to the AES67 summary below (same env var as the
+    // sender's own pacing lines). The PCM histogram lives inside the ingress
+    // DLL, so snapshot it before stopAndFinish() unloads the handles.
+    const diagnostics_env = std.process.getEnvVarOwned(u.a, "NSP_AES67_PTP_DIAGNOSTICS") catch null;
+    defer if (diagnostics_env) |value| u.a.free(value);
+    const ptp_diagnostics = if (diagnostics_env) |value| std.mem.eql(u8, value, "1") else false;
+    var pcm_latency = @import("pcm_capture.zig").LatencyStats{};
+    var render_latency = RenderLatency{};
+    if (ptp_diagnostics) {
+        if (pcm) |*session| pcm_latency = session.latency();
+        // shutdown() below finishes and unloads the render pipelines, so the
+        // render distribution is snapshotted here, next to the PCM one.
+        if (unified) {
+            var buffer: [4096]u8 = undefined;
+            if (pipelines[0].unifiedStats(&buffer)) |parsed| {
+                defer parsed.deinit();
+                render_latency = renderLatency(parsed.value);
+            } else |_| {}
+        }
+    }
     if (pcm) |*session| session.stopAndFinish();
     try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
     if(wasapi) |*session| {
@@ -746,6 +767,10 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (aes67_poll_failure) |err| return err;
         if (session.failed) return error.Aes67OutputFailed;
     }
+    // The only gate is the existing AES67 diagnostics switch: the two lines
+    // print after the summary whenever NSP_AES67_PTP_DIAGNOSTICS=1, even if this
+    // run had no AES67 output (they then honestly report samples=0).
+    if (ptp_diagnostics) logLatencyDiagnostics(render_latency, pcm_latency);
 }
 
 fn logAes67Summary(session: *aes67_module.Session) void {
@@ -769,6 +794,44 @@ fn logAes67Summary(session: *aes67_module.Session) void {
             p.role, p.source, p.domain, p.time_traceable, p.transitions, std.mem.sliceTo(&p.reason, 0),
         });
     }
+}
+
+/// Two extra diagnostic lines next to the AES67 summary, printed only when
+/// NSP_AES67_PTP_DIAGNOSTICS=1 (no new env var). Both numbers are 60 s /
+/// 100 x 600 ms sub-window percentiles: a sub-window maximum bounds every
+/// sample inside it, so the reported value can overstate but never understate;
+/// estimator=max means the window was not filled and the percentiles are the
+/// exact lifetime maximum instead.
+fn logLatencyDiagnostics(render: RenderLatency, pcm: @import("pcm_capture.zig").LatencyStats) void {
+    std.debug.print("nsp latency render p95_us={d} p99_us={d} max_us={d} samples={d} estimator={s}\n", .{
+        render.p95_us, render.p99_us, render.max_us, render.samples, @tagName(render.estimator),
+    });
+    std.debug.print("nsp latency pcm p95_us={d} p99_us={d} max_us={d} samples={d} estimator={s}\n", .{
+        pcm.p95_us, pcm.p99_us, pcm.max_us, pcm.samples, @tagName(pcm.estimator),
+    });
+}
+
+const RenderLatency = struct {
+    p95_us: u64 = 0,
+    p99_us: u64 = 0,
+    max_us: u64 = 0,
+    samples: u64 = 0,
+    estimator: @import("pcm_capture.zig").Estimator = .max,
+};
+
+/// Read the appended renderWake keys. Absent keys (an older croksor DLL) leave
+/// the line at samples=0 / estimator=max instead of failing the stats parse.
+fn renderLatency(value: u.Value) RenderLatency {
+    const wake = u.field(value, "renderWake");
+    if (wake != .object) return .{};
+    var result = RenderLatency{};
+    result.p95_us = u.number(u.field(wake, "deadlineOverrunP95Us")) catch 0;
+    result.p99_us = u.number(u.field(wake, "deadlineOverrunP99Us")) catch 0;
+    result.max_us = u.number(u.field(wake, "deadlineOverrunUsMax")) catch 0;
+    result.samples = u.number(u.field(wake, "deadlineOverrunSamples")) catch 0;
+    const estimator = u.string(u.field(wake, "deadlineOverrunEstimator")) catch "max";
+    if (result.samples > 0 and std.mem.eql(u8, estimator, "p95_subwindow")) result.estimator = .p95_subwindow;
+    return result;
 }
 
 fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8) !void {

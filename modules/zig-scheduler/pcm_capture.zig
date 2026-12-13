@@ -13,6 +13,40 @@ const Stats=*const fn(?*anyopaque,[*]u8,u32) callconv(.C) void;
 const Submit=*const fn(?*anyopaque,u64,u32,[*]const u8,usize) callconv(.C) c_int;
 const first_pcm_lane = 8;
 const pcm_sources = 8;
+/// Which statistic the PCM capture latency percentiles are. `p95_subwindow`
+/// means the ingress DLL's 60 s / 100 x 600 ms sub-window window was complete;
+/// `max` means it was not filled and the two percentiles fell back to the exact
+/// lifetime maximum (never silently reported as a percentile).
+pub const Estimator = enum { max, p95_subwindow };
+
+/// The five numbers of the PCM latency diagnostics line.
+pub const LatencyStats = struct {
+ p95_us: u64 = 0,
+ p99_us: u64 = 0,
+ max_us: u64 = 0,
+ samples: u64 = 0,
+ estimator: Estimator = .max,
+};
+
+/// Parse one ingress stats snapshot into the latency five-tuple. The fields are
+/// appended by newer ingress DLLs, so they are optional: when they are absent
+/// the result is samples=0 / estimator=max and the surrounding stats parse keeps
+/// working (an older DLL must not break the whole PCM status).
+pub fn parseIngressLatency(bytes: []const u8) LatencyStats {
+ var result = LatencyStats{};
+ const parsed = u.parse(bytes) catch return result;
+ defer parsed.deinit();
+ const samples = u.number(u.field(parsed.value, "samples")) catch 0;
+ if (samples == 0) return result;
+ result.samples = samples;
+ result.p95_us = u.number(u.field(parsed.value, "p95_us")) catch 0;
+ result.p99_us = u.number(u.field(parsed.value, "p99_us")) catch 0;
+ result.max_us = u.number(u.field(parsed.value, "max_us")) catch 0;
+ const estimator = u.string(u.field(parsed.value, "estimator")) catch "max";
+ if (std.mem.eql(u8, estimator, "p95_subwindow")) result.estimator = .p95_subwindow;
+ return result;
+}
+
 pub const Session=struct {
  captureLib:std.DynLib,ingressLib:std.DynLib,capture:?*anyopaque,
  ingress:[pcm_sources]?*anyopaque = [_]?*anyopaque{null} ** pcm_sources,
@@ -178,6 +212,32 @@ pub const Session=struct {
    .rendererProgress=if(self.shared) |p| p.progress() else self.pipeline.?.progress(),
    .mixesSpatialAndPcm=self.shared!=null,.appliesWindowsSessionVolume=false});
  }
+ /// One snapshot of the PCM capture latency (publish - observed) across the
+ /// attached ingresses, for the AES67 diagnostics lines. Each ingress keeps its
+ /// own 60 s histogram, so sources are combined conservatively: the largest
+ /// value wins, samples add up, and `p95_subwindow` is only reported when every
+ /// reporting source's window is complete.
+ pub fn latency(self: *const Session) LatencyStats {
+  var result = LatencyStats{};
+  if (self.stopped) return result;
+  var contributing = false;
+  var honest = true;
+  for (self.ingress) |handle| {
+   if (handle == null) continue;
+   var buffer: [4096]u8 = std.mem.zeroes([4096]u8);
+   self.ingressStats(handle, &buffer, buffer.len);
+   const source = parseIngressLatency(std.mem.sliceTo(&buffer, 0));
+   if (source.samples == 0) continue;
+   contributing = true;
+   result.samples += source.samples;
+   result.p95_us = @max(result.p95_us, source.p95_us);
+   result.p99_us = @max(result.p99_us, source.p99_us);
+   result.max_us = @max(result.max_us, source.max_us);
+   if (source.estimator != .p95_subwindow) honest = false;
+  }
+  if (contributing and honest) result.estimator = .p95_subwindow;
+  return result;
+ }
  pub fn stopAndFinish(self:*Session) void {
   if(self.stopped)return;
   if(self.agent) |*agent| {
@@ -196,6 +256,28 @@ pub const Session=struct {
  pub fn deinit(self:*Session) void {self.stopAndFinish();for (&self.windowLabels) |*label| {if(label.*) |*value| value.deinit(u.a);}if(self.pipeline) |*owned| owned.close();self.ingressLib.close();self.captureLib.close();u.a.free(self.ingressName);u.a.free(self.ingressEvent);if(self.agentStopPath) |path| u.a.free(path);}
 };
 
+
+test "ingress latency fields are optional and parsed conservatively" {
+ const modern = parseIngressLatency("{\"receivedPackets\":5,\"p95_us\":7,\"p99_us\":9,\"max_us\":11,\"samples\":3,\"estimator\":\"p95_subwindow\"}");
+ try std.testing.expectEqual(@as(u64, 7), modern.p95_us);
+ try std.testing.expectEqual(@as(u64, 9), modern.p99_us);
+ try std.testing.expectEqual(@as(u64, 11), modern.max_us);
+ try std.testing.expectEqual(@as(u64, 3), modern.samples);
+ try std.testing.expectEqual(Estimator.p95_subwindow, modern.estimator);
+ // An older ingress DLL carries none of the five fields: no samples, degraded
+ // estimator, and the rest of the stats parse still succeeds.
+ const legacy = parseIngressLatency("{\"receivedPackets\":5,\"submittedBlocks\":5}");
+ try std.testing.expectEqual(@as(u64, 0), legacy.samples);
+ try std.testing.expectEqual(@as(u64, 0), legacy.max_us);
+ try std.testing.expectEqual(Estimator.max, legacy.estimator);
+ // A partially filled window keeps its numbers but must not claim p95_subwindow.
+ const degraded = parseIngressLatency("{\"p95_us\":12,\"p99_us\":12,\"max_us\":12,\"samples\":2,\"estimator\":\"max\"}");
+ try std.testing.expectEqual(@as(u64, 12), degraded.p95_us);
+ try std.testing.expectEqual(Estimator.max, degraded.estimator);
+ // Invalid JSON cannot poison the caller.
+ const broken = parseIngressLatency("not json");
+ try std.testing.expectEqual(@as(u64, 0), broken.samples);
+}
 fn sourceName(base: [:0]const u16, source: usize) ![:0]u16 {
  if (source == 0) return u.a.dupeZ(u16, base);
  if (source >= pcm_sources) return error.PcmSourceUnavailable;
