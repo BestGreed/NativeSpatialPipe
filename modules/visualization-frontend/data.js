@@ -9,7 +9,7 @@ export function assert(ok,text){if(!ok)throw Error(text);}
 export function createValidator(schema){
 const near=(a,b)=>Math.abs(a-b)<=1e-8*Math.max(1,Math.abs(a),Math.abs(b));
 function spatial(s){
-  assert(s.positionValid===(s.position!==null),'位置有效性不一致');
+  assert(s.positionValid===(s.position!==null),'位置数据不完整');
   if(s.position===null){assert(s.rendererPosition===null,'未知位置不能有渲染坐标');return;}
   const [x,y,z]=s.position,r=Math.hypot(x,y,z)||1,expected=[x/r,-z/r,y/r];
   assert(s.rendererPosition!==null&&expected.every((v,i)=>near(v,s.rendererPosition[i])),'渲染坐标变换不一致');
@@ -71,7 +71,7 @@ function validate(m){
       const c=tap.coverage, ratio=c.expectedSamples?c.validSamples/c.expectedSamples:0;
       assert(c.expectedSamples===span&&c.validSamples<=span&&Math.abs(c.ratio-ratio)<1e-8,'覆盖率不一致');
       assert(c.validSamples%480===0&&tap.droppedBlocks*480===span-c.validSamples,'缺块计数不一致');
-      assert(['expectedSamples','validSamples','ratio'].every(k=>c[k]===m.coverage[name][k])&&tap.droppedBlocks===m.droppedBlocks[name],'tap 与 envelope 不一致');
+      assert(['expectedSamples','validSamples','ratio'].every(k=>c[k]===m.coverage[name][k])&&tap.droppedBlocks===m.droppedBlocks[name],'数据内容不完整');
       assert(!tap.snapshotComplete||(tap.quality==='live'&&c.ratio===1),'缺口不能标记为完整快照');
       assert(tap.quality!=='live'||c.ratio===1,'连续数据必须完整覆盖');
       const ids=new Set();

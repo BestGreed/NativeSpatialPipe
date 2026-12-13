@@ -99,7 +99,7 @@ try{
  }
  input('renderer').value='roar';input('renderer').listeners.change();
  assert.ok(input('roarCustomLayout.measurementFile'));
- assert.ok(input('outputLayout').children.some(o=>o.value==='roar-custom-6dof'&&o.disabled));
+ assert.ok(!input('outputLayout').children.some(o=>o.value==='roar-custom-6dof'),'the unimplemented 6DoF layout is not offered (A12)');
  const asioBefore=structuredClone(playback);
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
  assert.equal(input('sourcePolicy').value,'active');
@@ -168,14 +168,14 @@ try{
   assert.equal(input('aes67.ssrc'),undefined,'the base SSRC is not configurable');
   assert.equal(input('aes67.ptp.timestamping'),undefined,'timestamping is fixed to software and hidden');
   assert.equal(input('aes67.ptpGmid'),undefined,'the PTP GMID field does not exist');
-  const fixedNote=element('fields').querySelectorAll('p').find(item=>item.className==='aes67-fixed-note');
-  assert.ok(fixedNote,'the AES67 panel states the protocol-fixed values');
-  assert.match(fixedNote.textContent,/48 kHz/);assert.match(fixedNote.textContent,/L24/);
-  assert.match(fixedNote.textContent,/TTL 32/);assert.match(fixedNote.textContent,/SSRC 自动生成/);
-  assert.match(fixedNote.textContent,/软件时间戳/);
+  // A9/E: the transport-jargon note is gone, so SSRC/TTL/basePort no longer
+  // appear anywhere in the AES67 panel copy. One plain helper line remains.
+  assert.equal(element('fields').querySelectorAll('p').find(item=>item.className==='aes67-fixed-note'),undefined,'the fixed-parameter footnote is removed (A9)');
+  const aes67Text=element('fields').querySelectorAll('p').map(item=>item.textContent).join(' ');
+  for(const jargon of ['TTL','SSRC','basePort'])assert.ok(!aes67Text.includes(jargon),'AES67 copy no longer exposes '+jargon);
   const helperNote=element('fields').querySelectorAll('p').find(item=>item.className==='aes67-flow-note');
   assert.ok(!/采样率/.test(helperNote.textContent),'the helper no longer points at a sample-rate control');
-  assert.match(helperNote.textContent,/包时间/);assert.match(helperNote.textContent,/PTP/);
+  assert.match(helperNote.textContent,/自动分配/);assert.match(helperNote.textContent,/条流/);
   // Basic fields stay visible; protocol parameters and clock tuning fold away.
   const insideDetails=node=>{let item=node;while(item){if(item.tag==='details')return true;item=item.parentElement;}return false;};
   assert.equal(element('fields').querySelectorAll('details').length,1,'AES67 builds exactly one advanced-settings disclosure');
