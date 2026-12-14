@@ -420,18 +420,26 @@ impl Session {
 /// 8 ms at 1 ms ptime but 32 ms at 4 ms, a burst large enough to overflow the
 /// ASIO host buffer. Bounding the burst in real time keeps it constant.
 pub(crate) fn catch_up_slots(slot_period_ns: i128, budget_ns: i128) -> u32 {
-    // At most two packets at the 2 ms budget; a larger burst only adds
-    // receiver buffering.
-    (budget_ns / slot_period_ns.max(1)).clamp(1, 2) as u32
+    (budget_ns / slot_period_ns.max(1)).clamp(1, i128::from(CATCH_UP_SLOTS_MAX)) as u32
 }
 
-/// Default catch-up budget: 10 ms of audio, which `catch_up_slots` converts into
-/// the slots one wake-up may send. The two-slot clamp still bounds that burst, so
-/// the budget only widens what a late wake absorbs at coarse ptime: 4 ms packets
-/// now send up to three slots where a 2 ms budget allowed two, while at 1 ms the
-/// two budgets hit the same clamp. Slots beyond the batch are dropped by
-/// `Grid::due` and counted in `dropped_slots`.
-const CATCH_UP_BUDGET_NS: i128 = 10_000_000;
+/// Local policy, not an AES67 requirement. The protocol fixes what a packet means
+/// (RTP timestamps on a PTP media clock) and puts recovery on the receiver, so
+/// nothing standard says how much a sender may burst after waking late; Dante and
+/// RAVENNA style senders simply send the backlog and let the receiver's jitter
+/// buffer absorb it.
+///
+/// The window is deliberately the same 4 ms the consume cushion holds
+/// (`CONSUME_DELAY_SLOTS`): a wake that late is covered by the cushion, so the
+/// audio leaves as a short burst instead of being discarded here. A receiver whose
+/// buffer cannot take four 1 ms packets drops them itself, and that is the outcome
+/// we prefer: losing audio at the receiver because its buffer overflowed beats
+/// losing it at the sender while the receiver still had room.
+const CATCH_UP_SLOTS_MAX: u32 = 4;
+
+/// Catch-up budget: 4 ms of audio, matching the cushion above. Slots beyond the
+/// batch are dropped by `Grid::due` and counted in `dropped_slots`.
+const CATCH_UP_BUDGET_NS: i128 = 4_000_000;
 
 /// How far ahead of its own grid instant a packet is sent. The RTP timestamp,
 /// not the send instant, carries the sample position, so the lead spends no
@@ -1809,12 +1817,25 @@ mod tests {
         assert_eq!(catch_up_slots(1_000_000, 2_000_000), 2);
         // At 4 ms ptime the same budget is a single slot, not a 32 ms burst.
         assert_eq!(catch_up_slots(4_000_000, 2_000_000), 1);
-        // Any slot shorter than 1 ms still yields at most two slots.
-        assert_eq!(catch_up_slots(125_000, 2_000_000), 2);
+        // Shorter slots are capped by the 4 ms catch-up window, not by the budget.
+        assert_eq!(catch_up_slots(125_000, 2_000_000), 4);
         // Hostile or degenerate periods stay bounded.
-        assert_eq!(catch_up_slots(1, 20_000_000), 2);
-        assert_eq!(catch_up_slots(0, 2_000_000), 2);
+        assert_eq!(catch_up_slots(1, 20_000_000), 4);
+        assert_eq!(catch_up_slots(0, 2_000_000), 4);
         assert_eq!(catch_up_slots(1_000_000, 1), 1);
+    }
+
+    /// The latency target is 15 ms mouth-to-wire, composed of the host's 480-frame
+    /// capture block (10 ms), the consume cushion (CONSUME_DELAY_SLOTS slots) and
+    /// the send lead. Changing any of the three moves the budget, so this test
+    /// fails instead of letting the sum drift silently.
+    #[test]
+    fn the_latency_budget_adds_up_to_fifteen_ms() {
+        const CAPTURE_BLOCK_MS: i128 = 10; // host raw tap, 480 frames at 48 kHz
+        let cushion_ms = i128::from(CONSUME_DELAY_SLOTS);
+        let lead_ms = lead_ns(NS_PER_MS) / NS_PER_MS;
+        assert_eq!(CAPTURE_BLOCK_MS + cushion_ms + lead_ms, 15);
+        assert_eq!(cushion_ms, i128::from(CATCH_UP_SLOTS_MAX));
     }
 
     #[test]
@@ -2063,11 +2084,10 @@ mod tests {
     }
 
     #[test]
-    fn the_ten_ms_catch_up_budget_still_caps_the_burst_at_two_slots() {
-        // 10 ms absorbs a late wake-up at 1 ms and at 4 ms ptime alike, and the
-        // two-slot clamp keeps the burst from growing with the budget.
-        assert_eq!(CATCH_UP_BUDGET_NS, 10 * NS_PER_MS);
-        assert_eq!(catch_up_slots(1_000_000, CATCH_UP_BUDGET_NS), 2);
-        assert_eq!(catch_up_slots(4_000_000, CATCH_UP_BUDGET_NS), 2);
+    fn the_catch_up_budget_matches_the_cushion_window() {
+        // 4 ms of budget is four 1 ms slots: exactly what the cushion can hold.
+        assert_eq!(CATCH_UP_BUDGET_NS, 4 * NS_PER_MS);
+        assert_eq!(catch_up_slots(1_000_000, CATCH_UP_BUDGET_NS), 4);
+        assert_eq!(catch_up_slots(4_000_000, CATCH_UP_BUDGET_NS), 1);
     }
 }
