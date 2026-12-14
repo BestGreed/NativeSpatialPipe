@@ -1,3 +1,63 @@
+//! AES67 send session: RTP pacing on a PTP-anchored media clock.
+//!
+//! # Latency budget: 15 ms from app buffer to wire
+//!
+//! Pinned by `the_latency_budget_adds_up_to_fifteen_ms`; changing any row moves
+//! the budget and the test fails on purpose.
+//!
+//! | stage | value | where |
+//! | --- | --- | --- |
+//! | capture block quantization | 10 ms | host raw tap hands the engine 480-frame blocks |
+//! | ring cushion | 4 ms | `CONSUME_DELAY_SLOTS`, held by the consume gate |
+//! | send lead | 1 ms (min(slot, 2 ms)) | `LEAD_NS_MAX`, every packet leaves early |
+//!
+//! The first row is upstream quantization, not something the sender can shrink;
+//! the other two are the sender's own late-tolerance.
+//!
+//! # Parameters that look tunable but are coupled to the budget
+//!
+//! * `CONSUME_DELAY_SLOTS = 4` - how many slots the consume gate waits after the
+//!   producer fills a block. This is THE cushion: while the ring holds more than
+//!   one packet the sender can wake late and still put the packet on the wire at
+//!   its own timestamp. Raising it raises latency 1:1; lowering it clips exactly
+//!   the wake lateness the cushion was meant to absorb.
+//! * `CATCH_UP_SLOTS_MAX = 4` / `CATCH_UP_BUDGET_NS = 4 ms` - how many slots one
+//!   wake may still send after being late, before the rest are dropped as
+//!   `dropped_slots`. Bounded by the cushion, not by the latency budget: inside
+//!   4 ms the ring still has the packet, so catching up keeps the stream on time.
+//!   Past 4 ms the packets on the wire are genuinely late and only the receiver's
+//!   jitter buffer can save them, so bursting more would just push expired audio
+//!   at a receiver that then has to drop it anyway.
+//! * `LEAD_NS_MAX = 2 ms` - each packet is sent up to this early so a late wake
+//!   still lands inside its slot (1 ms at 1 ms ptime, 2 ms at 4 ms ptime).
+//! * prebuffer gate = one host block (480 frames) - consumption only starts once a
+//!   whole block exists, which is what makes the gate close on block boundaries
+//!   instead of dribbling packets.
+//! * `clock_servo`: `KP = 0.5`, `KI = 0.01`, `WINDOW_SLOTS = 500`,
+//!   `PPM_LIMIT = 200`, target level 456 frames (see `clock_servo.rs`). The level
+//!   is sampled once per consumed slot and the PI output moves the consume rate, so
+//!   the ring follows the host's sample clock instead of drifting off the PTP grid.
+//!
+//! # Diagnostic-only environment variables
+//!
+//! None of these change production behaviour when unset; they exist for
+//! measurement sessions and every one of them is described where it is read.
+//!
+//! * `NSP_AES67_PTP_DIAGNOSTICS=1` - emit the `nsp_aes67 pacing` / `nsp_aes67 ptp`
+//!   lines (and the per-session `nsp latency` lines) to stderr. Formatted on the
+//!   pacer thread but written by a BELOW_NORMAL helper thread: a synchronous
+//!   stderr write on the real-time thread once blocked it for 184 ms, which cost
+//!   4% of the slots and was audible as tearing.
+//! * `NSP_AES67_CLOCK_SERVO=off` - keep measuring the servo (level mean, windows,
+//!   ppm) but stop it from resampling the ring, so the frame accounting is exactly
+//!   1:1. Diagnostic only: the session validation gate compares frames received
+//!   with frames the host produced, and a correcting consume drifts off that
+//!   equality by design.
+//! * `NSP_AES67_BUFFER_MS=<8..=1024>` - override the ring capacity (default
+//!   100 ms). Used to show that the pre-fix 11.7 s session deaths were ring
+//!   overflow (400 ms capacity: `dropped_slots=0` over 165 s).
+//! * `NSP_AES67_HOLDOVER_MS` - see the read site; not part of the budget.
+//!
 use crate::{
     ptp::{self, MediaSource, OpenError, PtpRuntime},
     rtp::{self, Encoding, Flow, Grid, Output, ring::Ring},
