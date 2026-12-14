@@ -750,6 +750,10 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             } else |_| {}
         }
     }
+    // The two diagnostic lines are printed here, right after the snapshot and
+    // before any teardown: a failed stop or a failed pipeline validation used to
+    // return early and swallow them, which is exactly when they are most needed.
+    if (ptp_diagnostics) logLatencyDiagnostics(render_latency, pcm_latency);
     if (pcm) |*session| session.stopAndFinish();
     try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
     if(wasapi) |*session| {
@@ -767,10 +771,6 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (aes67_poll_failure) |err| return err;
         if (session.failed) return error.Aes67OutputFailed;
     }
-    // The only gate is the existing AES67 diagnostics switch: the two lines
-    // print after the summary whenever NSP_AES67_PTP_DIAGNOSTICS=1, even if this
-    // run had no AES67 output (they then honestly report samples=0).
-    if (ptp_diagnostics) logLatencyDiagnostics(render_latency, pcm_latency);
 }
 
 fn logAes67Summary(session: *aes67_module.Session) void {

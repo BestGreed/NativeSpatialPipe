@@ -5260,7 +5260,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "5643375aab0ebeda9e2e833711ce20285f2ef27accbaf582008f4c8ef387bd3a",
-      "sha256": "89e0e3fffaa5d144ac1545647c3d2729e58025e29eed6f80feb1bdfd8d777841"
+      "sha256": "a737de740071e4baaf8bbc35d09398ad307de7263f7ff59c7dbc8c4cb0d95ee0"
     },
     {
       "path": "modules/zig-scheduler/json_processing_probe.zig",
