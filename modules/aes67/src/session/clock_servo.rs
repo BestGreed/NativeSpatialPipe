@@ -100,6 +100,21 @@ pub(crate) struct ClockServo {
     target: f64,
 }
 
+/// Diagnostics switch: `NSP_AES67_CLOCK_SERVO=off` keeps the measurement
+/// (level mean, windows, ppm) but stops the servo from resampling the ring.
+/// The session validation gate compares the frames the host produced with the
+/// frames the send path consumed; a resampled consume drifts off that equality
+/// by design, so the gate rejects any session that ran with the correction on.
+fn correction_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        matches!(
+            std::env::var("NSP_AES67_CLOCK_SERVO").as_deref(),
+            Ok("off") | Ok("0")
+        )
+    })
+}
+
 impl ClockServo {
     pub(crate) fn new(samples: usize, channels: usize, sample_rate: u32) -> Self {
         Self {
@@ -191,7 +206,7 @@ impl ClockServo {
     pub(crate) fn consume(&mut self, ring: &mut Ring, out: &mut [f32]) -> bool {
         // ppm = 0 with a whole-frame read position is the untouched path: no
         // interpolation, so the output is bit-identical to a plain consume.
-        if !self.engaged || (self.ppm == 0.0 && self.phase == 0.0) {
+        if !self.engaged || correction_disabled() || (self.ppm == 0.0 && self.phase == 0.0) {
             return ring.consume(out);
         }
         let channels = self.channels;
