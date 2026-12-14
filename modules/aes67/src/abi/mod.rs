@@ -341,7 +341,13 @@ unsafe fn config(raw: *const ConfigV1) -> Option<Config> {
         _ => return None,
     };
     let sample_rate_usize = sample_rate as usize;
-    let buffer_ms = fallback(base.buffer_ms, 100);
+    // Diagnostics override: a larger ring absorbs one late wake instead of
+    // rejecting the block the pacer is about to need, which is what makes a
+    // measurement session survive long enough to fill the latency window.
+    let buffer_ms = std::env::var("NSP_AES67_BUFFER_MS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_else(|| fallback(base.buffer_ms, 100));
     let prebuffer_ms = fallback(base.prebuffer_ms, 10.min(buffer_ms));
     let lock_ms = fallback(base.lock_timeout_ms, 8_000);
     let loss_ms = fallback(base.loss_timeout_ms, 3_000);
