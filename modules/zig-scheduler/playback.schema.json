@@ -415,7 +415,7 @@
         "wasapi"
       ],
       "default": "asio",
-      "description": "Output transport. aes67 is a transport-only RTP/L24 sink; layout and downmix stay in the renderer/layout pipeline."
+      "description": "Output transport. aes67 sends RTP/L24; layout and downmix stay in the renderer."
     },
     "wasapi": {
       "type": [
@@ -518,12 +518,12 @@
           "type": "string",
           "maxLength": 63,
           "pattern": "^[\\x20-\\x7E]*$",
-          "description": "Optional device/session name advertised in SDP and in receiver device lists. Omitted or empty selects NSP-<COMPUTERNAME> at runtime; the trimmed name is at most 63 printable ASCII bytes (0x20-0x7E)."
+          "description": "Optional device name advertised in SDP and receiver device lists. Empty selects NSP-<COMPUTERNAME>; at most 63 printable ASCII characters."
         },
         "sourceFilter": {
           "type": "boolean",
           "default": true,
-          "description": "Emit an RFC 4570 single-source a=source-filter line for multicast flows. Default on: the reference daemon always emits it and SSM/IGMPv3 receivers require it; AES67 itself treats it as optional."
+          "description": "Emit an RFC 4570 single-source a=source-filter line for multicast flows. Default on; SSM/IGMPv3 receivers require it."
         },
         "ptimeUs": {
           "type": "integer",
@@ -538,31 +538,31 @@
         },
         "codec": {
           "enum": ["L16", "L24"],
-          "description": "Linear PCM encoding. Omitted selects L24, the production encoding; L16 stays selectable. 16-bit is 2 bytes/sample, 24-bit 3 bytes/sample, both big-endian per RFC 3551/RFC 3190."
+          "description": "Linear PCM encoding: L16 or L24. Omitted selects L24."
         },
         "basePort": {
           "type": "integer",
           "minimum": 1024,
           "maximum": 65534,
           "default": 5004,
-          "description": "Even base RTP port. Multicast: every flow uses it (flows differ by group). Unicast: flow k uses base + 2k (5004, 5006, ...; odd neighbours are RTCP)."
+          "description": "Even base RTP port. Multicast flows share it and differ by group; unicast flow k uses base + 2k."
         },
         "groupBase": {
           "type": "string",
           "default": "",
-          "description": "Base class-D multicast group (flow k = base + k, AES67 sec 6.1.3) or the unicast destination. Required when flows are omitted."
+          "description": "Base multicast group (flow k = base + k) or the unicast destination. Required when flows are omitted."
         },
         "sapAddress": {
           "type": "string",
           "default": "",
-          "description": "SAP announcement group. Empty selects RFC 2974 global scope 224.2.127.254:9875; the N150 deployment can be configured to 239.255.255.255. TTL is always 255 on SAP."
+          "description": "SAP announcement group. Empty uses 224.2.127.254:9875; a custom multicast group may be set."
         },
         "sapIntervalMs": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 300000,
           "default": 30000,
-          "description": "SAP repeat interval. RFC 2974 computes max(300 s, bandwidth-based) and adds a random offset; 30 s matches the reference daemon's default."
+          "description": "SAP repeat interval in milliseconds (1000–300000, default 30000)."
         },
         "payloadType": {
           "type": "integer",
@@ -573,12 +573,12 @@
         "srcInterfaceIp": {
           "type": "string",
           "default": "",
-          "description": "Session-level local IPv4 address used for egress selection: binds the sending sockets and drives IP_MULTICAST_IF. Required when any flow destination is a multicast group and that flow does not carry its own srcInterfaceIp; optional for unicast."
+          "description": "Local IPv4 address of the sending interface. Required when any flow destination is multicast and the flow has no srcInterfaceIp; optional for unicast."
         },
         "ptp": {
           "type": ["object", "null"],
           "additionalProperties": false,
-          "description": "The sender follows an external grandmaster only; there is no topology mode, BMCA or local fallback. Timestamping is always software; the sender never uses hardware timestamping.",
+          "description": "The sender follows an external grandmaster and always uses software timestamping.",
           "properties": {
             "domain": { "type": "integer", "minimum": 0, "maximum": 127, "default": 0 },
             "lockTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000, "default": 5000 }
@@ -600,9 +600,9 @@
             "additionalProperties": false,
             "required": ["destIp", "channels"],
             "properties": {
-              "destIp": {"type": "string", "description": "IPv4 destination of this flow: a unicast address or a multicast group. Required; a flow without a destination is rejected, and the web save path writes every per-flow address explicitly."},
-              "port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 5004, "description": "UDP port of this flow. 0 selects the session basePort and the web save path materializes it. Multicast flows normally share basePort and differ by group; explicit rows may name another even port."},
-              "channels": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Wire channels in this flow. AES67 media profile is 1-8 (sec 7.3 line 1556-1558); the 1440-byte payload budget can lower that. 16-channel layouts split as 2 x 8ch."},
+              "destIp": {"type": "string", "description": "IPv4 destination of this flow: a unicast address or a multicast group. Required."},
+              "port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 5004, "description": "UDP port of this flow. 0 selects the session basePort. Multicast flows normally share basePort and differ by group; explicit rows may name another even port."},
+              "channels": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Wire channels in this flow, 1–8; the 1440-byte payload budget can lower the maximum. 16-channel layouts split as 2 x 8."},
               "channelOffset": {"type": "integer", "minimum": 0, "maximum": 15, "description": "First wire channel of this flow in the session-wide interleaved input (flow0=0, flow1=8 for 16ch)."},
               "payloadType": {"type": "integer", "minimum": 96, "maximum": 127, "description": "Omitted inherits the session-level payloadType."},
               "srcInterfaceIp": {"type": "string", "default": "", "description": "Per-flow egress interface. Empty inherits the session-level srcInterfaceIp."}
@@ -636,7 +636,7 @@
         "unified"
       ],
       "default": "fixed",
-      "description": "AoIP and AES67 active follow live-render selection; fixed uses sourceStream; unified sends the combined spatial and PCM renderer to the selected backend."
+      "description": "AoIP active follows live-render selection; fixed uses sourceStream; unified sends the combined spatial and PCM renderer to the selected backend."
     },
     "pcmCapture": {
       "type": [

@@ -34,7 +34,6 @@ const $ = id => document.getElementById(id);
 let channelIds = ['FL','FR','C','LFE','SL','SR','BL','BR','TFL','TFR','TBL','TBR'];
 const fixtureRoot = '/contracts/visualization/v0/';
 const labels = {live:'连续数据',gap:'有缺块',stale:'数据过期',warmup:'预热中',disconnected:'已断开'};
-const gainModeLabels={applied:'已应用增益',ignored:'未应用增益','not-applicable':'不适用'};
 const keyOf = k => JSON.stringify([k.sessionId,k.streamEpoch,k.slot,k.generation]);
 const clamp = (x,a=0,b=1) => Math.max(a,Math.min(b,x));
 const dbText = x => x == null ? '—' : x.toFixed(1);
@@ -57,7 +56,6 @@ window.addEventListener('error',e=>diagnostic('runtime-error',e.message,{file:e.
 window.addEventListener('unhandledrejection',e=>diagnostic('unhandled-rejection',e.reason?.message||String(e.reason),{stack:e.reason?.stack}));
 diagnostic('page-open','Frontend loaded');
 const identityText = k => `槽位 ${k.slot} / 代次 ${k.generation}`;
-const objectLabel = k => `对象 ${k.slot}`;
 function meter(peak,n=4800){const mean=peak*peak/2;return {sampleCount:n,sumSquares:mean*n,meanSquare:mean,samplePeak:peak,rmsDbfs:peak?10*Math.log10(mean):null,peakDbfs:peak?20*Math.log10(peak):null,silent:peak===0,overFullScale:peak>1};}
 function spatial(p){const r=Math.hypot(...p)||1;return {position:p,positionValid:true,coordinateSystem:'listener-relative-x-right-y-up-z-back',provenance:'raw',units:'source-unverified',rendererPosition:[p[0]/r,-p[2]/r,p[1]/r],rendererTransform:'normalize-x-negz-y'};}
 function simulate(now){
@@ -89,7 +87,7 @@ function accept(m){
   if(m.messageType==='history'){state.history=m;updateUI();return;}
   if(m.messageType==='negotiated'){negotiated=true;$('frameLabel').textContent=`${m.publishRateHz} Hz 数据 / 30 fps 画面`;return;}
   if(m.messageType!=='snapshot')return;
-  if(state.source==='socket')assert(negotiated,'连接不完整，请重新连接');
+  if(state.source==='socket')assert(negotiated,'服务需先返回 negotiated 再发送快照');
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
   if(state.scope===scope&&state.snapshot){assert(m.telemetrySeq>state.snapshot.telemetrySeq&&m.sourceSequenceRange.start>=state.snapshot.sourceSequenceRange.endExclusive,'已忽略重复或倒序快照');}
   if(state.scope!==scope){state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
@@ -194,9 +192,9 @@ function updateUI(){
   const sameLayout=state.layout?.layoutRevision===m.layoutRevision&&state.layout?.routeId===m.routeId;
   const layoutName=[...outputLayouts,...deviceLayouts].find(p=>'ideal'+p.id.replaceAll('.','')+'-v1'===state.layout?.layoutRevision)?.id;
   $('layoutLabel').textContent=sameLayout?(layoutName??'未知布局')+' · 理想方向':'布局未知 · 声道表';
-  $('footerState').textContent='48 kHz · 480 帧';
+  $('footerState').textContent=`${m.routeId} · 48 kHz / 480 帧 · 全带`;
   if(!state.error)notice(state.source==='replay'?(state.window?'整段 60 秒录制统计 · 覆盖率按所选窗口计算':'真实录制源数据回放 · 输出为 ROAR 离线重渲染'):state.source==='socket'?(simulated?'服务提供模拟数据 · 未接通现场音频':'仅订阅遥测 · 页面不控制音频'):state.source==='import'?'离线记录 · 导入后不推进时间':state.window?'模拟历史样例 · 独立固定记录，不是动画累计结果':'模拟数据 · 未接通现场音频');
-  const sig=[...state.objects.keys()].join('|');if(sig!==selectorSignature){selectorSignature=sig;const empty=document.createElement('option');empty.value='';empty.textContent='选择对象（含未定位对象）';$('objectSelect').replaceChildren(empty);for(const [k,{object:o}]of state.objects){const option=document.createElement('option');option.value=k;option.textContent=objectLabel(o.objectKey)+(o.kind==='static'?' · 静态声床':!o.spatial.positionValid?' · 未定位':'');$('objectSelect').append(option);}}
+  const sig=[...state.objects.keys()].join('|');if(sig!==selectorSignature){selectorSignature=sig;const empty=document.createElement('option');empty.value='';empty.textContent='选择对象（含未定位对象）';$('objectSelect').replaceChildren(empty);for(const [k,{object:o}]of state.objects){const option=document.createElement('option');option.value=k;option.textContent=identityText(o.objectKey)+(o.kind==='static'?' · 静态声床':!o.spatial.positionValid?' · 未定位':'');$('objectSelect').append(option);}}
   $('objectSelect').value=state.objects.has(state.selected)?state.selected:'';
   const channels=displayedChannels();
   updateUpmixPanel();
@@ -214,12 +212,12 @@ function updateInspector(){
   if(channelIds.includes(state.selected)){
     const c=displayedChannels().find(c=>c.channelId===state.selected);if(!c)return;
     $('selectionTitle').textContent=`声道 ${c.channelId}`;
-    rows(target,[['RMS',`${dbText(c.meter.rmsDbfs)} dBFS`],['Sample peak',c.meter.samplePeak==null?'未知':`${dbText(c.meter.samplePeak?20*Math.log10(c.meter.samplePeak):null)} dBFS`],['空间定位',c.channelId==='LFE'?'不定向':'理想化方向'],['数据口径','渲染输出（全带）']]);return;
+    rows(target,[['RMS',`${dbText(c.meter.rmsDbfs)} dBFS`],['Sample peak',c.meter.samplePeak==null?'未知':`${dbText(c.meter.samplePeak?20*Math.log10(c.meter.samplePeak):null)} dBFS`],['空间定位',c.channelId==='LFE'?'不定向':'理想化方向'],['测量位置','render-ready']]);return;
   }
   const o=state.objects.get(state.selected)?.object;
   if(!o){$('selectionTitle').textContent='对象已结束';target.textContent='此生命周期已离开当前完整快照。';return;}
-  $('selectionTitle').textContent=objectLabel(o.objectKey);
-  rows(target,[['类型',o.kind==='static'?'静态声床':'动态对象'],['RMS',`${dbText(o.meter.rmsDbfs)} dBFS`],['原始坐标',o.spatial.position?.map(v=>v.toFixed(2)).join(', ')||'未知'],['声源类别',o.sourceCategory==='speech-candidate'?'人声候选 · 离线音轨':isVoiceCategory(o.sourceCategory)?'人声 · 来源已标注':o.sourceCategory||'未识别'],['应用归属',o.applicationName||'未知'],['增益模式',gainModeLabels[state.snapshot.taps['decoded-input'].gainMode]??state.snapshot.taps['decoded-input'].gainMode],['位置单位','源单位 · 未校准'],['对象标识',identityText(o.objectKey)]]);
+  $('selectionTitle').textContent=identityText(o.objectKey);
+  rows(target,[['类型',o.kind==='static'?'静态声床':'动态对象'],['RMS',`${dbText(o.meter.rmsDbfs)} dBFS`],['原始坐标',o.spatial.position?.map(v=>v.toFixed(2)).join(', ')||'未知'],['声源类别',o.sourceCategory==='speech-candidate'?'人声候选 · 离线音轨':isVoiceCategory(o.sourceCategory)?'人声 · 来源已标注':o.sourceCategory||'未识别'],['应用归属',o.applicationName||'未知'],['gain',state.snapshot.taps['decoded-input'].gainMode],['位置单位','源单位 · 未校准']]);
 }
 function buildChannelButtons(ids){
  channelIds=[...ids];$('channels').replaceChildren();
@@ -403,18 +401,18 @@ function navigationStep(now){
   lastHeadingYaw=heading.yaw;lastHeadingPitch=heading.pitch;
   for(let i=0;i<3;i++)gridOffset[i]=(gridOffset[i]+heading.flow[i]*dt)% .5;
   const r=navigation.result,translation=r.translation,turn=Math.abs(r.sceneDelta[0])>.0003?(r.sceneDelta[0]>0?'场景左转':'场景右转'):'旋转稳定';
-  $('headingStatus').textContent=baseline?'性能对照 · 航向与分层关闭':!fresh?'参考暂停 · 回稳':r.stationaryLock?.active?'远处静止参考锁定 · 低参考位姿暂停':prediction?.pose==='holding'?'参考暂不可靠 · 使用上一帧估计':prediction?.pose==='predicted'?'参考暂不可靠 · 使用上一帧估计':prediction?.pose==='reconciling'?'参考恢复中':r.valid?`${turn} · 一致度 ${Math.round(r.confidence*100)}%${legacyMode?' · 旧算法':''}`:r.reason;
+  $('headingStatus').textContent=baseline?'性能对照 · 航向与分层关闭':!fresh?'参考暂停 · 回稳':r.stationaryLock?.active?'远处静止参考锁定 · 低参考位姿暂停':prediction?.pose==='holding'?'低置信度姿态保持 · 等待观测':prediction?.pose==='predicted'?'姿态短时前推 · 等待观测':prediction?.pose==='reconciling'?'姿态回归观测':r.valid?`${turn} · 一致度 ${Math.round(r.confidence*100)}%${legacyMode?' · 旧算法':''}`:r.reason;
   if(legacyMode&&!baseline)$('headingStatus').textContent=`旧算法对照 · ${$('headingStatus').textContent}`;
   $('flowStatus').textContent=prediction?.flow==='predicted'?`流向短时前推：${direction(displayNav.result.visualFlow||[0,0,0],.04)}`:prediction?.flow==='reconciling'?`流向回归观测：${direction(displayNav.result.visualFlow||[0,0,0],.04)}`:r.cooperativeFlow?.valid?`多源${direction(r.cooperativeFlow.scene,.04)}移 → ${direction(r.cooperativeFlow.observer,.04)}移候选`:translation?state.source==='replay'?`共同空间流：${direction(translation,.04)} · 源单位`:`模拟场景流：${direction(translation)}移`:'共同流动：参考不足';
   $('flowStatus').dataset.flow=JSON.stringify({cooperative:r.cooperativeFlow?.valid||false,scene:r.cooperativeFlow?.scene||translation||null,observer:r.cooperativeFlow?.observer||null,confidence:r.cooperativeFlow?.confidence||0,prediction:prediction?.flow||'none'});
   $('energyStatus').textContent=`全声场能量方位流：${r.energyAvailable?direction(r.energyFlow):'参考不足'}`;
-  $('energyStatus').title=r.flowAvailable?`其中独立声源残差：${direction(r.dominantFlow)}；已从此项扣除共同运动`:'包含全部对象；未扣除共同运动。';
+  $('energyStatus').title=r.flowAvailable?`其中独立声源残差：${direction(r.dominantFlow)}；已从此项扣除共同运动`:'能量方位流包含所有连续对象，不扣除共同运动；独立声源残差参考不足';
   const shape=pattern.result,shapeVisible=!baseline&&shape.valid&&(state.source!=='socket'||now-state.received<350);
   $('patternStatus').hidden=!shapeVisible;
   if(shapeVisible){const db=shape.anchors.map(a=>Math.round(a.db)),gradient=shape.gradientValid?` · 稳定强度梯度（${shape.gradientDirection==='far-to-near-rising'?'近端':'远端'}更强）`:'';$('patternStatus').textContent=`纵深点列 · 远/中/近 ${db.join(' / ')} dBFS${gradient}`;}
   $('patternStatus').dataset.pattern=JSON.stringify({valid:shapeVisible,kind:shape.kind,slots:shape.anchors.map(a=>Number(a.key.split(':').at(-2))),db:shape.anchors.map(a=>a.db),span:shape.span,frames:shape.frames,gradient:shape.gradientValid?shape.gradientDirection:null});
   const idle=state.mode==='navigation'&&!r.valid&&!['predicted','reconciling'].includes(prediction?.pose)&&!state.reduced&&!state.paused;
-  $('headingNote').textContent=heading.phase?'参考网格重定位':now<manualUntil?'手动观察 · 自动参考暂缓':idle?(r.cooperativeFlow?.valid?'流向候选 · 中心微幅浮动':'参考不足 · 中心微幅浮动'):prediction?.pose==='predicted'?'参考暂不可靠 · 使用上一帧估计':prediction?.pose==='reconciling'?'参考恢复中':`共同旋转候选 · 视觉偏转 ${(heading.yaw/rad).toFixed(0)}° / ${(heading.pitch/rad).toFixed(0)}°`;
+  $('headingNote').textContent=heading.phase?'参考网格重定位':now<manualUntil?'手动观察 · 自动参考暂缓':idle?(r.cooperativeFlow?.valid?'流向候选 · 中心微幅浮动':'参考不足 · 中心微幅浮动'):prediction?.pose==='predicted'?'短时前推 · 等待新观测':prediction?.pose==='reconciling'?'前推校正 · 平滑回归':`共同旋转候选 · 视觉偏转 ${(heading.yaw/rad).toFixed(0)}° / ${(heading.pitch/rad).toFixed(0)}°`;
   $('headingStatus').dataset.relocations=heading.relocations;
   $('headingStatus').dataset.estimate=JSON.stringify({algorithm:legacyMode?'legacy':'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:prediction||null});
 }
@@ -599,7 +597,7 @@ async function getHistory(seconds){const request=++historyGeneration;
     else if(state.source==='replay'){const r=await fetch(`/replay/history-${seconds}.json`);assert(r.ok,'录制历史读取失败');data=await r.json();}
     else if(state.source==='socket'){const url=new URL($('endpoint').value);url.protocol=url.protocol==='wss:'?'https:':'http:';url.pathname=`/v1/routes/${encodeURIComponent(state.snapshot.routeId)}/history`;url.search=`?window=${seconds}&band=all`;const r=await fetch(url,{signal:AbortSignal.timeout(5000)});assert(r.ok,`历史请求失败 ${r.status}`);data=await r.json();}
     else throw Error('请先导入对应窗口的 history JSON');
-    validate(data);assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,'历史窗口不匹配');if(state.source==='socket')assert(['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>data[k]===state.snapshot[k]),'配置已变更，请重新加载历史');if(request!==historyGeneration)return;state.window=seconds;state.history=data;
+    validate(data);assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,'历史窗口不匹配');if(state.source==='socket')assert(['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>data[k]===state.snapshot[k]),'历史与当前配置不同，请重新读取');if(request!==historyGeneration)return;state.window=seconds;state.history=data;
     document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',Number(b.dataset.window)===seconds));updateUI();if(state.source==='demo')notice('模拟历史样例 · 独立固定记录，不是演示动画的累计结果');
   }catch(e){state.error=e.message;notice(e.message);}
 }
@@ -617,8 +615,8 @@ async function loadReplay(){
   state.paused=false;$('pause').textContent='Ⅱ 暂停画面';$('pause').setAttribute('aria-pressed','false');$('pausedBadge').hidden=true;
   notice('正在加载 Wwise 一分钟录制记录…');
   try{
-    const response=await fetch('/replay/manifest.json');assert(response.ok,'回放数据未安装');const manifest=await response.json();if(generation!==replayGeneration)return;
-    assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender','回放数据版本不匹配');
+    const response=await fetch('/replay/manifest.json');assert(response.ok,'尚未生成回放数据，请先运行 prepare-replay.py');const manifest=await response.json();if(generation!==replayGeneration)return;
+    assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender','回放来源不符合预期');
     const responseLayout=await fetch('/replay/layout.json');assert(responseLayout.ok,'缺少回放布局');const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
     const voiceProbe=new URLSearchParams(location.search).get('voice')==='probe';
     let overlay=frame=>frame;
@@ -627,6 +625,7 @@ async function loadReplay(){
       assert(labelsResponse.ok,'缺少离线人声候选标签');
       overlay=createVoiceOverlay(await labelsResponse.json(),manifest);
       if(generation!==replayGeneration)return;
+      notice('已加载原始音轨的人声活动候选标签；结果尚未经过人工核验');
     }
     replayManifest=manifest;state.layout=loadedLayout;
     const player=new Replay(manifest,async file=>{const r=await fetch(`/replay/${file}`);assert(r.ok,'回放分块读取失败');const frames=await r.json();for(const frame of frames)validate(overlay(frame));return frames;},
@@ -759,7 +758,7 @@ async function connectLive(){
     socket=new WebSocket(url);$('connect').textContent='断开';
     watchSignalPath(http, generation);
     socket.onopen=()=>{if(generation!==socketGeneration)return;socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice('已连接 · 等待协商与快照');};
-    socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,'数据无法识别');accept(JSON.parse(e.data));}catch(err){state.error=`数据被拒绝：${err.message}`;notice(state.error);}};
+    socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,'消息格式错误或超过 2 MiB');accept(JSON.parse(e.data));}catch(err){state.error=`数据被拒绝：${err.message}`;notice(state.error);}};
     socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.error='服务已断开 · 正在等待重连';notice(state.error);updateUI();scheduleReconnect();};socket.onerror=()=>notice('连接失败，请检查地址与服务状态');
   }catch(e){state.error=e.message;notice(e.message);scheduleReconnect();}
 }
@@ -768,7 +767,7 @@ $('connect').onclick=()=>{
   connectLive();
 };
 $('file').onchange=async e=>{try{
-  const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件过大');messages.push(validate(JSON.parse(await file.text())));}
+  const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件超过 2 MiB');messages.push(validate(JSON.parse(await file.text())));}
   assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),'仅支持 layout、snapshot 或 history 文件');
     if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m);}
   document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',Number(b.dataset.window)===state.window));updateUI();

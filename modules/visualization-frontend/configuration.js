@@ -4,7 +4,6 @@ await uiReady;
 const $=id=>document.getElementById(id);
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
-const sessionStateLabels={running:'运行中',starting:'正在启动',stopping:'正在停止',stopped:'已停止',idle:'空闲',faulted:'故障','recovery-required':'上次会话异常退出，需要恢复',unreachable:'后端无响应'};
 function message(text,error=false){$('result').textContent=text.split(/(?<=。)/u).filter(Boolean).map(part=>translate(part)).join(' ');$('result').dataset.error=String(error);}
 function markDirty(){dirty=true;$('dirtyState').textContent='有未保存修改';}
 async function api(path,options={}){const response=await fetch('/api/web/'+path,{cache:'no-store',...options});const data=await response.json();if(!response.ok)throw Error(data.error??`HTTP ${response.status}`);return data;}
@@ -63,12 +62,12 @@ function advancedGroup(container,title,note){const details=document.createElemen
 function render(){
  routePreview=null;$('fields').replaceChildren();if(!working)return;
  if(id==='backend'){
-  const body=group('后端启动默认值');field(body,'version','配置版本','integer');field(body,'spatialFormat','默认空间格式','text',formats,'这是启动默认值，不会切换当前端点；FSA 启动时可能显式指定格式。');field(body,'fullTiming','完整时序统计','checkbox');return;
+  const body=group('后端启动默认值');field(body,'version','配置版本','integer');field(body,'spatialFormat','默认空间格式','text',formats,'这是启动默认值，不会切换当前端点；FSA 启动时可能显式指定格式。');field(body,'fullTiming','完整时序统计','checkbox',null,'保存后需要重启后端服务才能加载。');return;
  }
  const channelLabels=deviceChannels(working);
- const recording=group('诊断录制（默认关闭）');field(recording,'recording.rawStreamStats','原始空间流统计','checkbox',null,'下次启动时启用每路对象与床声道的统计。');field(recording,'recording.pcm','PCM 旁录','checkbox',null,'独立有界录音池，保存 DSP 前音频；磁盘跟不上会丢录音块，不阻塞播放。');field(recording,'recording.telemetrySnapshots','遥测快照存档','checkbox',null,'额外保存文本日志，可能占用大量磁盘；关闭后实时遥测与可视化仍可使用。');
- let body=group('渲染器与输出设备');field(body,'renderer','渲染后端','text',['roar','lira'],'ROAR 当前使用 OLR 模式；LIRA 是独立渲染后端。');field(body,'outputBackend','输出方式','text',[{value:'aoip',label:'原生 AoIP 网络输出'},{value:'asio',label:'外挂 ASIO 输出'},{value:'wasapi',label:'WASAPI 系统播放端点'},{value:'aes67',label:'AES67 网络输出（RTP / L24）'}]);if(working.outputBackend==='asio')field(body,'driver','ASIO 驱动标识','text',null,'从本机已注册的驱动中选择；这里只读取注册表，不打开设备。');if(working.outputBackend==='wasapi')field(body,'wasapi.endpointId','WASAPI 输出端点 ID','text',null,'共享模式，当前支持 48 kHz 双声道；保留系统音效处理。不会改变默认输入端点。');
- field(body,'outputLayout','核心渲染布局','text',outputLayouts.map(p=>({value:p.id,label:p.id+' · '+p.channels.length+' 声道',disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),working.outputBackend==='wasapi'?'LSAC 将 7.1.4 下混至 WASAPI 设备的 2.0 输出。':'切换布局会按声道名称迁移校准和接线。');
+ const recording=group('诊断录制（默认关闭）');field(recording,'recording.rawStreamStats','原始空间流统计','checkbox',null,'下次启动时启用每路对象和 Bed 声道统计。');field(recording,'recording.pcm','PCM 旁录','checkbox',null,'独立有界录音池，保存 DSP 前音频；磁盘跟不上会丢录音块，不阻塞播放。');field(recording,'recording.telemetrySnapshots','遥测快照存档','checkbox',null,'额外保存 JSONL，可能占用大量磁盘；关闭后实时遥测与可视化仍可使用。');
+ let body=group('渲染器与输出设备');field(body,'renderer','渲染后端','text',['roar','lira'],'ROAR 当前使用 OLR 模式；LIRA 是独立渲染后端。');field(body,'outputBackend','输出方式','text',[{value:'aoip',label:'原生 AoIP 网络输出'},{value:'asio',label:'外挂 ASIO 输出'},{value:'wasapi',label:'WASAPI 系统播放端点'},{value:'aes67',label:'AES67 网络输出'}],'保存后下次 NSp 会话生效，不自动中断当前播放。');if(working.outputBackend==='asio')field(body,'driver','ASIO 驱动标识','text',null,'从本机注册驱动中选择，或输入 asio:{CLSID}。这里只读取注册表，不打开设备。');if(working.outputBackend==='wasapi')field(body,'wasapi.endpointId','WASAPI 输出端点 ID','text',null,'共享模式，当前支持 48 kHz 双声道；保留端点 APO 处理。不会改变默认输入端点。');
+ field(body,'outputLayout','核心渲染布局','text',[...outputLayouts.map(p=>({value:p.id,label:p.id+' · '+p.channels.length+' 声道',disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),...(working.renderer==='lira'?[]:[{value:'roar-custom-6dof',label:'6DoF 测量自定义（预留）',disabled:true}])],working.outputBackend==='wasapi'?'LSAC 将 7.1.4 下混至 WASAPI 设备的 2.0 输出。':'切换布局会按声道名称迁移校准和接线。');
  if(working.outputBackend==='wasapi'){
   const wasapiMode=field(body,'wasapi.mode','WASAPI 输出模式','text',[{value:'shared',label:'共享'},{value:'exclusive',label:'独占'}]);
   if(!wasapiMode.value)wasapiMode.value='shared';
@@ -79,22 +78,28 @@ function render(){
   field(body,'lsac.filterFile','LSAC 实测 FIR 路径','text');
  }
  if(working.outputBackend==='aes67'){
-  body=group('AES67 网络输出（RTP / L16 · L24）');
-  field(body,'aes67.name','设备名（留空自动）','text',null,'留空时使用 NSP-<计算机名>；该名字会出现在 SDP 与接收端设备列表。');
-  field(body,'aes67.srcInterfaceIp','源网卡绑定 IP（可空）','text',null,'留空由系统路由选择发送网卡；组播目标必填，必须是本机单播 IPv4。');
+  body=group('AES67 网络输出');
+  field(body,'aes67.name','设备名（留空自动）','text',null,'留空时使用 NSP-<计算机名>。');
+  field(body,'aes67.srcInterfaceIp','源网卡绑定 IP（可空）','text',null,'组播目标时必填；须为本机单播 IPv4。');
   const flows=Array.isArray(working.aes67?.flows)?working.aes67.flows:[];
   const layoutChannels=deviceChannels(working).length;
   const maxFlowChannels=aes67MaxChannelsPerFlow(working.aes67);
   const flowNeeded=Math.ceil(layoutChannels/maxFlowChannels);
-  field(body,'aes67.flows.0.destIp','起始组播组（流 1 目标）','text',null,'流 1 的目标地址；其余流按组播组递增、端口 5004 自动派生，也可在高级设置里逐流覆盖。');
+  field(body,'aes67.flows.0.destIp','起始组播组（流 1 目标）','text');
   field(body,'aes67.flows.0.port','流 1 RTP 端口','integer',null,'AES67 默认 5004。');
   const basicNote=document.createElement('p');basicNote.className='aes67-flow-note';
-  basicNote.textContent='日常只需填设备名、网卡与起始组播地址；每流最多 '+maxFlowChannels+' 声道，当前布局 '+layoutChannels+' 声道拆成 '+flowNeeded+' 条流，其余流自动分配地址和端口。';
+  basicNote.textContent='日常只需填设备名、网卡与起始组播地址；其余流自动分配地址和端口。';
   body.parentElement.append(basicNote);
+  const packNote=document.createElement('p');packNote.className='aes67-flow-note';
+  packNote.textContent='打包规则：每流最多 '+maxFlowChannels+' 声道；当前布局 '+layoutChannels+' 声道拆成 '+flowNeeded+' 条流。';
+  body.parentElement.append(packNote);
+  const fixedNote=document.createElement('p');fixedNote.className='aes67-fixed-note';
+  fixedNote.textContent='固定参数：48 kHz · L24 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。';
+  body.parentElement.append(fixedNote);
 
   // Advanced settings are collapsed by default: everything that a deployment
   // can tune but does not need to touch for a standard AES67 session.
-  const advanced=advancedGroup(body.parentElement,'高级设置（协议、时钟与逐流参数）','对接第三方设备或特殊时钟拓扑时使用，日常保持默认。');
+  const advanced=advancedGroup(body.parentElement,'高级设置（协议、时钟与逐流参数）','对接第三方设备时使用；日常保持默认。');
   const advancedHeading=text=>{const p=document.createElement('p');p.className='config-advanced-heading';p.textContent=text;advanced.append(p);};
   advancedHeading('打包与负载');
   const ptime=field(advanced,'aes67.ptimeUs','打包时长','integer',[{value:1000,label:'1 ms · 48 帧'},{value:4000,label:'4 ms · 192 帧'}],'常规选 1 ms；网络抖动大才选 4 ms。');
@@ -120,7 +125,7 @@ function render(){
     // shows its current values so the table never looks like a gap.
     const destination=document.createElement('span');destination.className='aes67-flow-readonly';
     destination.textContent=String(flow?.destIp??'').trim()||'（未填写）';
-    destination.title='流 1 的目标与端口在基础设置中编辑';
+    destination.title='流 1 在基础设置中编辑';
     destCell.append(destination);
     const port=document.createElement('span');port.className='aes67-flow-readonly';
     port.textContent=flow?.port==null||flow?.port===''?'5004（默认）':String(flow.port);
@@ -137,7 +142,7 @@ function render(){
   });
   flowWrap.append(flowTable);advanced.append(flowWrap);
   const flowNote=document.createElement('p');flowNote.className='aes67-flow-note';
-  flowNote.textContent='留空表示自动分配；组播地址按流递增。';advanced.append(flowNote);
+  flowNote.textContent='留空表示自动分配。';advanced.append(flowNote);
   const auto=document.createElement('button');auto.type='button';auto.textContent='重新自动分配流地址';
   auto.addEventListener('click',()=>{try{
    const next=collect();
@@ -159,7 +164,7 @@ function render(){
   ptime.addEventListener('change',replan);
  }
  const session=working.outputBackend==='aes67'?group('会话与渲染'):body;
- field(session,'mediaFoundation.enabled','启用 Media Foundation 播放适配','checkbox',null,'让音乐/视频播放与系统时钟对齐。');
+ field(session,'mediaFoundation.enabled','启用 Media Foundation 播放适配','checkbox',null,'仅影响 Playback 的 MF 时间戳对齐；AES67 输出同样可开启。');
  const sourcePolicies=[{value:'fixed',label:'固定源流'},{value:'unified',label:'空间流与普通 PCM 统一输入',disabled:working.renderer==='lira'}];
  if(supportsActiveSource(working.outputBackend))sourcePolicies.unshift({value:'active',label:'自动跟随活动流'});
  field(session,'sourcePolicy','选流方式','text',sourcePolicies,working.outputBackend==='aes67'?'AES67 默认使用固定源流。':'');
@@ -167,12 +172,12 @@ function render(){
   const slotProfile=field(session,'unifiedSlotProfile','输入槽位配置','text',[
    {value:'standard',label:'标准'},
    {value:'dtsxHtCompact',label:'DTS:X HT 紧凑（测试）'}
-  ],'仅用于 DTS:X 家庭影院设备。');
+  ],'紧凑配置仅供 DTS:X 家庭影院端点使用。Bed 和 PCM 各预热 4 路，最多各 8 路。');
   if(!slotProfile.value)slotProfile.value='standard';
   const primary=field(session,'unifiedPrimaryPolicy','空间主流选举','text',[
    {value:'legacy',label:'沿用当前默认策略'},
    {value:'objectCount',label:'按活跃对象数异步选举（测试）'}
-  ]);
+  ],'保存后在下一次会话启动时生效。');
   if(!primary.value)primary.value='legacy';
  }
  if(working.sourcePolicy==='fixed'||(working.outputBackend==='asio'&&working.sourcePolicy!=='unified'))field(session,'sourceStream','固定源流索引（0–3）','integer');
@@ -198,7 +203,7 @@ function render(){
  pcmEnabled.addEventListener('change',updatePcmFields);updatePcmFields();
  if(working.outputLayout==='7.1.4'&&working.renderer==='roar'){
   body=group('普通 PCM 上混');
-  const upmixEnabled=field(body,'wasapiUpmix.enabled','启用 Joint 上混','checkbox',null,'需先启用统一输入与 PCM 捕获。');
+  const upmixEnabled=field(body,'wasapiUpmix.enabled','启用 Joint 上混','checkbox',null,'先选择「空间流与普通 PCM 统一输入」并启用普通 PCM 捕获。');
   const upmixPaths=[
    field(body,'wasapiUpmix.dllPath','Joint DLL（绝对路径）','text',null,'安装位置未检测到文件时，可填自定义路径。'),
    field(body,'wasapiUpmix.modelPath','模型文件（绝对路径）','text'),
@@ -214,8 +219,8 @@ function render(){
   upmixEnabled.addEventListener('change',updateUpmixFields);updateUpmixFields();
  }
  if(working.outputBackend==='aoip'){body=group('AoIP 网络模块');field(body,'aoip.interfaceIp','本机发送网卡 IPv4','text');field(body,'aoip.masterIp','主时钟 IPv4','text',null,'留空时自动跟随发送网卡上的 PTPv1 主时钟；填写地址时固定跟随。');field(body,'aoip.mac','设备 MAC（12 位十六进制，无分隔符）','text');field(body,'aoip.name','网络设备名称（ASCII）','text');field(body,'aoip.txLatencyUs','TX 延迟设置（微秒）','integer',null,'默认 4000，即 4 ms；不是发包周期。');field(body,'aoip.framesPerPacket','每包帧数','integer',null,'默认 32；0 按接收端请求，覆盖值需接收端兼容。');field(body,'aoip.prebufferFrames','PCM 预缓冲（帧）','integer',null,'范围 32–4800 帧；默认 960（20 ms），64 帧约 1.33 ms。');}
- body=group('公共 DSP · 渲染输出池内处理');const lsacGain=working.lsac?.enabled&&working.lsac.gain!=null;const limiterPath=working.lsac?.enabled&&working.lsac.limiter?'lsac.limiter':'outputProcessing.limiter';field(body,'outputProcessing.bypass','跳过整个公共 DSP','checkbox',null,'跳过全部音量/延迟/限幅处理。');field(body,lsacGain?'lsac.gain':'master','主音量（线性，1 为原值）');field(body,limiterPath+'.enabled','启用 limiter','checkbox');field(body,limiterPath+'.ceiling','峰值上限（0–1）');field(body,limiterPath+'.releaseMs','释放时间（ms）');field(body,limiterPath+'.lookaheadFrames','前视（0–4800 源帧）','integer','', '开启 limiter 时增加相应延迟；源采样率为 48 kHz。');
- if(working.lsac?.enabled){body=group('LSAC 虚拟低音');field(body,'lsac.virtualBass.enabled','启用虚拟低音','checkbox',null,'生成可重放的较高谐波，保留原有空间方向。');field(body,'lsac.virtualBass.amount','增强强度（0–0.5）','number',null,'首版建议 0.18；0 仅保留低频保护。');field(body,'lsac.virtualBass.highpassHz','低频保护高通（Hz）','number',null,'0 为关闭；启用范围 80–180 Hz。虚拟低音可继续工作。');}
+ body=group('公共 DSP · 渲染输出池内处理');const lsacGain=working.lsac?.enabled&&working.lsac.gain!=null;const limiterPath=working.lsac?.enabled&&working.lsac.limiter?'lsac.limiter':'outputProcessing.limiter';field(body,'outputProcessing.bypass','跳过整个公共 DSP','checkbox',null,'开启后音量、trim、延迟和 limiter 均不处理；中性配置也会自动跳过。');field(body,lsacGain?'lsac.gain':'master','主音量（线性，1 为原值）');field(body,limiterPath+'.enabled','启用 limiter','checkbox');field(body,limiterPath+'.ceiling','峰值上限（0–1）');field(body,limiterPath+'.releaseMs','释放时间（ms）');field(body,limiterPath+'.lookaheadFrames','前视（0–4800 源帧）','integer','', '开启 limiter 时增加相应延迟；源采样率为 48 kHz。');
+ if(working.lsac?.enabled){body=group('LSAC 虚拟低音');field(body,'lsac.virtualBass.enabled','启用虚拟低音','checkbox',null,'生成可重放的较高谐波，保留原有空间方向；保存后下次会话生效。');field(body,'lsac.virtualBass.amount','增强强度（0–0.5）','number',null,'首版建议 0.18；0 仅保留低频保护。');field(body,'lsac.virtualBass.highpassHz','低频保护高通（Hz）','number',null,'0 为关闭保护高通；启用范围 80–180Hz。虚拟低音可继续工作。');}
  body=group('声道校准');
  const wrap=document.createElement('div');wrap.className='config-channels';const table=document.createElement('table');const head=document.createElement('tr');for(const title of ['标准声道','Trim（线性）','延迟（源帧）']){const th=document.createElement('th');th.textContent=title;head.append(th);}table.append(head);
  for(let i=0;i<channelLabels.length;i++){const row=document.createElement('tr');const name=document.createElement('th');name.scope='row';name.textContent=channelLabels[i];row.append(name);for(const [key,kind] of [['trim','number'],['delayFrames','integer']]){const cell=document.createElement('td');field(cell,`outputProcessing.${key}.${i}`,`${channelLabels[i]} ${key}`,kind);cell.querySelector('span').hidden=true;row.append(cell);}table.append(row);}wrap.append(table);body.parentElement.append(wrap);
@@ -228,8 +233,8 @@ function render(){
   if(working.channelOrder==='custom')field(speaker,`routing.sourceChannelIndices.${i}`,`输出槽 ${i+1} 的声道`,'integer',channelLabels.map((label,value)=>({value,label})));else speaker.textContent=channelLabels[source?.[i]]??'?';
   row.append(speaker);const device=document.createElement('td');field(device,`routing.physicalChannels.${i}`,`输出槽 ${i+1} 的设备输出通道`,'integer',null,'',1);device.querySelector('span').hidden=true;row.append(device);routeTable.append(row);
  }routeWrap.append(routeTable);route.parentElement.append(routeWrap);}
- if(working.renderer!=='lira'){working.positionMapping??={mode:'scaled',reference:1};body=group('ROAR / OLR 坐标映射');field(body,'positionMapping.mode','半径映射','text',[{value:'scaled',label:'保留距离'},{value:'direction',label:'只保留方向'}]);field(body,'positionMapping.reference','半径参考值','number',null,'保留距离会按参考值缩放半径；只保留方向时参考值必须为 1。');}
- if(working.renderer!=='lira'){working.roarCustomLayout??={version:1,measurementFile:null};const slot=group('ROAR · 6DoF 自定义布局插槽（预留）');field(slot,'roarCustomLayout.measurementFile','测量配置路径（可留空）','text',null,'该功能暂未启用。');}
+ if(working.renderer!=='lira'){working.positionMapping??={mode:'scaled',reference:1};body=group('ROAR / OLR 坐标映射');field(body,'positionMapping.mode','半径映射','text',['scaled','direction']);field(body,'positionMapping.reference','半径参考值','number',null,'scaled 保留完整半径并除以参考值；direction 使用单位方向，参考值必须为 1。');}
+ if(working.renderer!=='lira'){working.roarCustomLayout??={version:1,measurementFile:null};const slot=group('ROAR · 6DoF 自定义布局插槽（预留）');field(slot,'roarCustomLayout.measurementFile','测量配置路径（可留空）','text',null,'仅保存插槽信息；本轮不加载测量文件，也不启用自定义几何或实时追踪。');}
  body=group('模块路径');field(body,'bridgeDll','ROAR 桥接 DLL（绝对路径）','text');if(working.outputBackend==='asio')field(body,'asioDll','ASIO 输出 DLL（绝对路径）','text');if(working.outputBackend==='wasapi')field(body,'wasapi.dllPath','WASAPI 输出 DLL（绝对路径）','text');field(body,'rendererDll','LIRA DLL（LIRA 时必填）','text');
  updateRoutePreview();
 }
@@ -240,19 +245,19 @@ async function load(next=id){
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
   $('configTitle').textContent=id==='playback'?'播放与公共 DSP':'后端默认配置';$('playbackTab').setAttribute('aria-pressed',String(id==='playback'));$('backendTab').setAttribute('aria-pressed',String(id==='backend'));
   $('applyInfo').textContent=id==='playback'?'输出方式（含 AES67）或 AoIP 参数修改后重启 FSA 生效；其他播放配置下次会话读取。不自动重启。':'保存后需要后端服务重启；FSA 重启不一定会重启已驻留的后端。';
-  $('fileInfo').textContent=translate(value.exists?'文件：':'尚无文件；首次保存会创建并登记：')+' '+value.path;$('revisionInfo').textContent=translate('文件修订：')+' '+value.revision+' · '+translate('生效状态：需重启后生效');$('dirtyState').textContent='';
-  render();rawDirty=false;$('rawConfig').value=value.raw??JSON.stringify(working??value.config,null,2);message(value.validationError?'配置文件无法解析或内容不完整，原文件已保留；请在下方「高级：完整 JSON」里修复后保存。':'已读取配置。',Boolean(value.validationError));
+  $('fileInfo').textContent=translate(value.exists?'文件：':'尚无文件；首次保存会创建并登记：')+' '+value.path;$('revisionInfo').textContent=translate('文件修订：')+' '+value.revision+' · '+translate(' · 当前会话是否已加载：未知（不假定保存即生效）');$('dirtyState').textContent='';
+  render();rawDirty=false;$('rawConfig').value=value.raw??JSON.stringify(working??value.config,null,2);message(value.validationError?'当前配置校验：'+value.validationError+'。请修正后保存。':'已读取配置。',Boolean(value.validationError));
  }catch(error){message(error.message,true);}finally{loading=false;$('save').disabled=!loaded;}
 }
 $('configForm').addEventListener('submit',async event=>{event.preventDefault();$('save').disabled=true;try{if(rawDirty)throw Error('请先将修改的 JSON 应用到表单，再保存。');const config=collect();
   if(id==='playback')materializeAes67Destinations(config.aes67);
   const problems=id==='playback'?validateAes67(config):[];
   if(problems.length){const first=problems[0];const input=Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===first.path);if(input){for(let item=input.parentElement;item;item=item.parentElement){if(item.tag==='details'||item.tagName==='DETAILS'){item.open=true;break;}}input.setAttribute('aria-invalid','true');input.focus?.();input.scrollIntoView?.({block:'center'});}throw Error('配置校验未通过：\n'+problemText(problems));}
-  const saved=await api('config/'+id,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});loaded=saved;working=prepare(saved.config,id);render();dirty=false;$('dirtyState').textContent='已保存，未自动应用';$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('revisionInfo').textContent=translate('文件修订：')+' '+saved.revision+' · '+translate('生效状态：需重启后生效');$('rawConfig').value=JSON.stringify(saved.config,null,2);message('校验通过，已保存。');}catch(error){message(error.message==='RevisionConflict'?'文件已被其他入口修改，请重新读取后再编辑。':error.message,true);}finally{$('save').disabled=false;}});
+  const saved=await api('config/'+id,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});loaded=saved;working=prepare(saved.config,id);render();dirty=false;$('dirtyState').textContent='已保存，未自动应用';$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('revisionInfo').textContent=translate('文件修订：')+' '+saved.revision+' · '+translate(' · 当前会话是否已加载：未知');$('rawConfig').value=JSON.stringify(saved.config,null,2);message('校验通过，已保存。'+(id==='playback'?'输出方式（含 AES67）或 AoIP 参数修改后重启 FSA；其他配置下次会话读取。':'重启后端服务后加载。'));}catch(error){message(error.message==='RevisionConflict'?'文件已被其他入口修改，请重新读取后再编辑。':error.message,true);}finally{$('save').disabled=false;}});
 $('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>load();
 $('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message('表单已同步到 JSON，尚未保存。');}catch(error){message(error.message,true);}};
 $('rawConfig').addEventListener('input',()=>{rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error('配置必须是 JSON 对象');working=prepare(value,id);render();rawDirty=false;markDirty();message('JSON 已应用到表单，尚未保存。');}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-async function poll(){try{const state=await api('status');const fsa=state.fsa;const code=sessionStateLabels[state.backend?.sessionState]??state.backend?.sessionState??'后端离线 / 未启动';$('runtime').textContent=translate(fsa.known?(fsa.stale?'FSA 状态已过期':'FSA 在线'):'FSA 状态未知')+' · '+translate(code)+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?translate('端点：')+' '+fsa.endpoint:'';$('runtimeConfig').textContent=translate(state.backend?.config?'后端已加载配置':'后端未加载配置；读取状态不会启动 NSp。');}catch(error){$('runtime').textContent='状态读取失败：'+error.message;}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
+async function poll(){try{const state=await api('status');const fsa=state.fsa;const code=state.backend?.sessionState??'后端离线 / 未启动';$('runtime').textContent=translate(fsa.known?(fsa.stale?'FSA 状态已过期':'FSA 在线'):'FSA 状态未知')+' · '+translate(code)+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?translate('端点：')+' '+fsa.endpoint:'';$('runtimeConfig').textContent=state.backend?.config?translate('后端当前内存配置：')+' '+JSON.stringify(state.backend.config):translate('读取状态不会启动 NSp。');}catch(error){$('runtime').textContent='状态读取失败：'+error.message;}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
 try{const bootstrap=await api('bootstrap');token=bootstrap.token;const listing=await api('drivers');for(const driver of listing.drivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}await load();poll();}catch(error){message('无法连接 Web API Host：'+error.message+'。请通过 FSA 的 Web 地址打开此页。',true);}

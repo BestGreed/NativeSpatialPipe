@@ -287,14 +287,14 @@ export function aes67BlockProblems(aes,channels){
  // Optional device name: empty/blank means "omit" (runtime derives
  // NSP-<COMPUTERNAME>); otherwise printable ASCII with spaces, <=63 trimmed.
  if(Object.hasOwn(aes,'name')&&aes.name!==undefined){
-  if(typeof aes.name!=='string')problems.push({path:'aes67.name',message:'AES67 设备名必须是字符串'});
+  if(typeof aes.name!=='string')problems.push({path:'aes67.name',message:'AES67 设备名无效'});
   else if(aes.name.trim().length>63)problems.push({path:'aes67.name',message:'AES67 设备名最长 63 个字符'});
   else if(!/^[\x20-\x7E]*$/.test(aes.name))problems.push({path:'aes67.name',message:'AES67 设备名只能包含可打印 ASCII 字符（含空格）'});
  }
  if(!intRange(aes?.ptpDomain,0,127))problems.push({path:'aes67.ptpDomain',message:'AES67 PTP domain 必须在 0–127'});
  if(aes?.ptp!=null){
   const ptp=aes.ptp;
-  if(typeof ptp!=='object'||Array.isArray(ptp))problems.push({path:'aes67.ptp',message:'AES67 PTP 配置必须是对象'});
+  if(typeof ptp!=='object'||Array.isArray(ptp))problems.push({path:'aes67.ptp',message:'AES67 PTP 配置无效'});
   else{
    if(Object.hasOwn(ptp,'domain')&&!intRange(ptp.domain,0,127))problems.push({path:'aes67.ptp.domain',message:'AES67 PTP domain 必须在 0–127'});
    if(Object.hasOwn(ptp,'lockTimeoutMs')&&!intRange(ptp.lockTimeoutMs,100,120000))problems.push({path:'aes67.ptp.lockTimeoutMs',message:'AES67 PTP 锁定超时必须在 100–120000 ms'});
@@ -312,22 +312,22 @@ export function aes67BlockProblems(aes,channels){
   if(!isAes67Destination(flow?.destIp))problems.push({path:'aes67.flows.'+index+'.destIp',message:'流 '+(index+1)+' 目标 IP 必须是有效的单播 IPv4 或组播组'});
   // Mirror aes67_config.zig: RTP ports are 1024-65534 even.
   if(!intRange(flow?.port,1024,65534)||Number(flow?.port)%2!==0)problems.push({path:'aes67.flows.'+index+'.port',message:'流 '+(index+1)+' 端口必须是 1024–65534 的偶数'});
-  if(!intRange(flow?.channels,1,aes67MaxChannelsPerFlow(aes)))problems.push({path:'aes67.flows.'+index+'.channels',message:'流 '+(index+1)+' 声道必须在 1–'+aes67MaxChannelsPerFlow(aes)+'（当前打包模式）'});
+  if(!intRange(flow?.channels,1,aes67MaxChannelsPerFlow(aes)))problems.push({path:'aes67.flows.'+index+'.channels',message:'流 '+(index+1)+' 声道必须在 1–'+aes67MaxChannelsPerFlow(aes)});
   if(flow?.channelOffset!==offset)problems.push({path:'aes67.flows.'+index+'.channelOffset',message:'声道不能在流之间留空或重复'});
   offset+=Number(flow?.channels??0);
   const address=parseIpv4(flow?.destIp)?.join('.');
   // Multicast flows share the base port and differ by group; unicast walks
   // base + 2k (RTP keeps even media ports).
   if(intRange(flow?.port,1024,65534)&&Number(flow?.port)%2===0){
-   if(multicastIpv4(address)&&Number(flow?.port)!==basePort)problems.push({path:'aes67.flows.'+index+'.port',message:'组播流必须使用基准端口 '+basePort+'，靠组播组区分'});
-   else if(!multicastIpv4(address)&&Number(flow?.port)!==basePort+2*index)problems.push({path:'aes67.flows.'+index+'.port',message:'单播流 '+(index+1)+' 的端口必须是基准端口再加 2×序号（'+basePort+'+'+(2*index)+'）'});
+   if(multicastIpv4(address)&&Number(flow?.port)!==basePort)problems.push({path:'aes67.flows.'+index+'.port',message:'组播流必须使用基准端口 '+basePort});
+   else if(!multicastIpv4(address)&&Number(flow?.port)!==basePort+2*index)problems.push({path:'aes67.flows.'+index+'.port',message:'单播流 '+(index+1)+' 端口必须为 '+(basePort+2*index)});
   }
   if(multicastIpv4(address)){
    if(seenGroups.has(address))problems.push({path:'aes67.flows.'+index+'.destIp',message:'每条 AES67 组播流必须使用不同的目标组'});
    seenGroups.add(address);
   }
   const key=address+':'+Number(flow?.port??0);
-  if(seen.has(key))problems.push({path:'aes67.flows.'+index+'.port',message:'流 '+(index+1)+' 目标地址与端口与前面的流重复'});
+  if(seen.has(key))problems.push({path:'aes67.flows.'+index+'.port',message:'流 '+(index+1)+' 与前面的流地址端口重复'});
   seen.add(key);
  });
  // Multicast egress is resolved per flow: a flow-level override or the
@@ -346,7 +346,7 @@ export function validateAes67(value){
  if(value?.aes67!=null)problems=problems.concat(aes67BlockProblems(value.aes67,channels));
  else if(value?.outputBackend==='aes67')problems.push({path:'aes67.flows.0.destIp',message:'AES67 至少需要填写流 1 的目标地址'});
  if(value?.outputBackend==='aes67'){
-  if(value.sampleRate!==48000)problems.push({path:'sampleRate',message:'AES67 固定 48000 Hz（后端尚未实现重采样）'});
+  if(value.sampleRate!==48000)problems.push({path:'sampleRate',message:'AES67 固定 48000 Hz'});
   if(!['fixed','unified'].includes(value.sourcePolicy))problems.push({path:'sourcePolicy',message:'AES67 选流方式必须是固定源流或统一输入'});
  }
  return problems;

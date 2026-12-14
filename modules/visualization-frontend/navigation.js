@@ -58,7 +58,7 @@ export class Navigation {
     const objects=new Map(tap.objects.filter(o=>o.kind==='dynamic'&&o.spatial.positionValid&&norm(o.spatial.position)>1e-5).map(o=>[JSON.stringify([o.objectKey.sessionId,o.objectKey.streamEpoch,o.objectKey.slot,o.objectKey.generation]),{p:o.spatial.position,e:o.meter.meanSquare||0}]));
     const previous=this.previous,dt=previous?(m.sourceTimeUs-previous.time)/1e6:0;
     this.previous={objects,time:m.sourceTimeUs,end:m.sourceSequenceRange.endExclusive};
-    if(!previous||dt<=0||dt>.25||tap.quality!=='live'||!tap.snapshotComplete||previous.end!==m.sourceSequenceRange.start){this.stationary.reset();this.sparseState=null;this.good=0;this.tracks.clear();this.previousRate=null;this.previousDelta=null;this.flowHistory=[];this.cooperativeHistory=[[],[]];this.previous=tap.quality==='live'&&tap.snapshotComplete?this.previous:null;return this.result=empty('参考信号不稳定，正在恢复');}
+    if(!previous||dt<=0||dt>.25||tap.quality!=='live'||!tap.snapshotComplete||previous.end!==m.sourceSequenceRange.start){this.stationary.reset();this.sparseState=null;this.good=0;this.tracks.clear();this.previousRate=null;this.previousDelta=null;this.flowHistory=[];this.cooperativeHistory=[[],[]];this.previous=tap.quality==='live'&&tap.snapshotComplete?this.previous:null;return this.result=empty('参考中断 / 预热');}
     const pairs=[];for(const [key,o]of objects){const old=previous.objects.get(key);if(!old)continue;
       const a=positional?old.p:unit(old.p),b=positional?o.p:unit(o.p),track=this.tracks.get(key),velocity=sub(b,a).map(x=>x/dt);
       const age=Math.min(1,(track?.age||0)/4),coherence=track?.coherence??.65;
@@ -97,10 +97,10 @@ export class Navigation {
     for(let i=0;i<fitPairs.length;i++){const p=fitPairs[i],old=this.tracks.get(p.key),agreement=fitResult.errors[i]<=fitResult.threshold?1:0;
       this.tracks.set(p.key,{age:Math.min(12,(old?.age||0)+1),coherence:clamp((old?.coherence??.65)*.65+agreement*.35,.1,1),velocity:p.velocity});}
     for(const key of this.tracks.keys())if(!objects.has(key))this.tracks.delete(key);
-    if(fitResult.degenerate){this.good=0;result.reason='参考信号不稳定，正在恢复';return this.result=result;}
+    if(fitResult.degenerate){this.good=0;result.reason='参考几何退化';return this.result=result;}
     if(fitResult.inlierRatio<(sourceSpace&&result.groupMotion.valid ? .5 : sourceSpace ? .58 : .55)||effectiveConfidence<(sourceSpace ? .44 : .65)){this.good=0;this.previousDelta=null;return this.result=result;}
     const {r,t}=fitResult,confidence=effectiveConfidence;
-    if(angle>Math.min((sourceSpace?60:70)*rad,dt*(sourceSpace?12:8))){this.good=0;result.reason='参考信号不稳定，正在恢复';return this.result=result;}
+    if(angle>Math.min((sourceSpace?60:70)*rad,dt*(sourceSpace?12:8))){this.good=0;result.reason='变化过快 / 参考跳变';return this.result=result;}
     const rate=angle/dt;if(!sourceSpace&&this.previousRate!==null&&Math.abs(rate-this.previousRate)>6&&fitResult.inlierRatio<.85){this.good=0;result.reason='运动时序突变';return this.result=result;}this.previousRate=rate;
     const deltaVector=[Math.atan2(r[2],r[8]),Math.asin(clamp(-r[5],-1,1)),Math.atan2(r[3],r[4])];
     if(this.previousDelta&&(sourceSpace?Math.abs(deltaVector[0])>8*rad&&Math.abs(this.previousDelta[0])>8*rad&&deltaVector[0]*this.previousDelta[0]<0&&effectiveConfidence<.7:norm(sub(deltaVector,this.previousDelta))>Math.max(.045,dt*.35)&&effectiveConfidence<.85)){this.good=0;this.previousDelta=deltaVector;result.reason='旋转方向突变';return this.result=result;}

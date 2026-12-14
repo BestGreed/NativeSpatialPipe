@@ -54,7 +54,7 @@ export class Navigation {
     const objects=new Map(tap.objects.filter(o=>o.kind==='dynamic'&&o.spatial.positionValid&&norm(o.spatial.position)>1e-5).map(o=>[JSON.stringify([o.objectKey.sessionId,o.objectKey.streamEpoch,o.objectKey.slot,o.objectKey.generation]),{p:o.spatial.position,e:o.meter.meanSquare||0}]));
     const previous=this.previous,dt=previous?(m.sourceTimeUs-previous.time)/1e6:0;
     this.previous={objects,time:m.sourceTimeUs,end:m.sourceSequenceRange.endExclusive};
-    if(!previous||dt<=0||dt>.25||tap.quality!=='live'||!tap.snapshotComplete||previous.end!==m.sourceSequenceRange.start){this.good=0;this.previous=tap.quality==='live'&&tap.snapshotComplete?this.previous:null;return this.result=empty('参考信号不稳定，正在恢复');}
+    if(!previous||dt<=0||dt>.25||tap.quality!=='live'||!tap.snapshotComplete||previous.end!==m.sourceSequenceRange.start){this.good=0;this.previous=tap.quality==='live'&&tap.snapshotComplete?this.previous:null;return this.result=empty('参考中断 / 预热');}
     const pairs=[];for(const [key,o]of objects){const old=previous.objects.get(key);if(old)pairs.push({key,a:stableScale?old.p:unit(old.p),b:stableScale?o.p:unit(o.p),e:o.e});}
     if(pairs.length<6){this.good=0;return this.result=empty('有效对象不足');}
     // Coincident voice layers must not count as independent spatial references.
@@ -65,7 +65,7 @@ export class Navigation {
     if(energy){result.energyFlow=result.energyFlow.map(x=>x/energy);result.energyAvailable=true;}
     if(!fitResult||fitResult.support<.7||fitResult.confidence<.65){this.good=0;return this.result=result;}
     const {r,t,confidence}=fitResult,angle=Math.acos(clamp((r[0]+r[4]+r[8]-1)/2,-1,1));
-    if(angle>Math.min(35*rad,dt*5)){this.good=0;result.reason='参考信号不稳定，正在恢复';return this.result=result;}
+    if(angle>Math.min(35*rad,dt*5)){this.good=0;result.reason='变化过快 / 参考跳变';return this.result=result;}
     result.confidence=confidence;result.valid=++this.good>=3;result.reason=result.valid?'共同场景旋转 · 非头部追踪':'一致性确认中';
     result.sceneDelta=[Math.atan2(r[2],r[8]),Math.asin(clamp(-r[5],-1,1)),Math.atan2(r[3],r[4])];
     const inverse=r.map((_,i)=>r[(i%3)*3+Math.floor(i/3)]);
