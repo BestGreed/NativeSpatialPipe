@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
+    fmt,
     io::{self, Write},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -18,6 +19,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use std::fmt::Write as _;
 
 pub const INVALID: i32 = -22;
 pub const STATE: i32 = -2;
@@ -422,9 +425,13 @@ pub(crate) fn catch_up_slots(slot_period_ns: i128, budget_ns: i128) -> u32 {
     (budget_ns / slot_period_ns.max(1)).clamp(1, 2) as u32
 }
 
-/// Default catch-up budget: 2 ms of audio, the same bound as the 1 ms default
-/// ptime under the previous 8-slot limit.
-const CATCH_UP_BUDGET_NS: i128 = 2_000_000;
+/// Default catch-up budget: 10 ms of audio, which `catch_up_slots` converts into
+/// the slots one wake-up may send. The two-slot clamp still bounds that burst, so
+/// the budget only widens what a late wake absorbs at coarse ptime: 4 ms packets
+/// now send up to three slots where a 2 ms budget allowed two, while at 1 ms the
+/// two budgets hit the same clamp. Slots beyond the batch are dropped by
+/// `Grid::due` and counted in `dropped_slots`.
+const CATCH_UP_BUDGET_NS: i128 = 10_000_000;
 
 /// How far ahead of its own grid instant a packet is sent. The RTP timestamp,
 /// not the send instant, carries the sample position, so the lead spends no
@@ -482,6 +489,353 @@ fn descriptions_changed(old: &[Description], new: &[Description]) -> bool {
 
 mod clock_servo;
 mod pacer;
+
+/// One diagnostics publish, from the pacer thread to the writer thread.
+///
+/// Every field is plain data: building this formats nothing, allocates nothing
+/// and touches no I/O, so the send path only ever hands over values. The writer
+/// thread renders the two lines from it.
+#[derive(Clone, Copy)]
+struct DiagSnapshot {
+    unix_ns: u128,
+    state: &'static str,
+    timer: &'static str,
+    priority: &'static str,
+    rate: u32,
+    ptime_us: u32,
+    samples_per_packet: u32,
+    max_catch_up: u32,
+    packets: u64,
+    frames: u64,
+    due_slots: u64,
+    caught_up_slots: u64,
+    dropped_slots: u64,
+    max_wake_late_us: u64,
+    p99_wake_late_us: u64,
+    ring_dropped: u64,
+    send_errors: u64,
+    silent_packets: u64,
+    ring_frames: usize,
+    consumed_frames: u64,
+    nonzero_frames: u64,
+    peak_abs: f32,
+    nonzero_frames_total: u64,
+    pacing: &'static str,
+    clock_ppm: f64,
+    clock_mean_frames: f64,
+    clock_windows: u64,
+    wake_p50_us: u64,
+    wake_p90_us: u64,
+    wake_p95_us: u64,
+    wake_p99_us: u64,
+    wake_real_max_us: i64,
+    wake_samples: u64,
+    ptp_mode: &'static str,
+    role: &'static str,
+    source: &'static str,
+    gm: Option<[u8; 8]>,
+    domain: u8,
+    time_traceable: bool,
+    ptp_timescale: bool,
+    reason: &'static str,
+    timestamping: TimestampMode,
+    offset_ns: f64,
+    rate_ppm: f64,
+    fit_rms_ns: f64,
+    rms_limit_ns: f64,
+    holdover_ms: u32,
+    sap_interval_ms: u128,
+    transitions: u64,
+    /// `ptp::Diagnostics` is private field by field and neither `Copy` nor
+    /// `Clone`, so its `Debug` text is the only way to keep the follower
+    /// counters on the line. Rendering it is the one formatter call the pacer
+    /// still makes: bounded, allocation free, once a second.
+    follower: FollowerDump,
+}
+
+impl DiagSnapshot {
+    /// The exact two lines the pacer used to write. Field order, separators and
+    /// every number format are unchanged, so report parsers keep their columns.
+    fn render(&self) -> String {
+        let mut text = String::with_capacity(1536);
+        let _ = writeln!(
+            text,
+            "nsp_aes67 pacing unix_ns={} state={} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={} clock_ppm={:.2} clock_mean_frames={:.1} clock_windows={} wake_p50_us={} wake_p90_us={} wake_p95_us={} wake_p99_us={} wake_real_max_us={} wake_samples={}",
+            self.unix_ns,
+            self.state,
+            self.timer,
+            self.priority,
+            self.rate,
+            self.ptime_us,
+            self.samples_per_packet,
+            self.max_catch_up,
+            self.packets,
+            self.frames,
+            self.due_slots,
+            self.caught_up_slots,
+            self.dropped_slots,
+            self.max_wake_late_us,
+            self.p99_wake_late_us,
+            self.ring_dropped,
+            self.send_errors,
+            self.silent_packets,
+            self.ring_frames,
+            self.consumed_frames,
+            self.nonzero_frames,
+            self.peak_abs,
+            self.nonzero_frames_total,
+            self.pacing,
+            self.clock_ppm,
+            self.clock_mean_frames,
+            self.clock_windows,
+            self.wake_p50_us,
+            self.wake_p90_us,
+            self.wake_p95_us,
+            self.wake_p99_us,
+            self.wake_real_max_us,
+            self.wake_samples,
+        );
+        let _ = writeln!(
+            text,
+            "nsp_aes67 ptp unix_ns={} state={} mode={} role={} source={} gm={} domain={} time_traceable={} ptp_timescale={} reason={} timestamping={:?} offset_ns={} rate_ppm={} fit_rms_ns={} rms_limit_ns={} rate_limit_ppm={RATE_LIMIT_PPM} holdover_ms={} sap_interval_ms={} transitions={} {}",
+            self.unix_ns,
+            self.state,
+            self.ptp_mode,
+            self.role,
+            self.source,
+            Gm(self.gm),
+            self.domain,
+            self.time_traceable,
+            self.ptp_timescale,
+            self.reason,
+            self.timestamping,
+            self.offset_ns,
+            self.rate_ppm,
+            self.fit_rms_ns,
+            self.rms_limit_ns,
+            self.holdover_ms,
+            self.sap_interval_ms,
+            self.transitions,
+            self.follower.text(),
+        );
+        text
+    }
+}
+
+/// Room for the `Debug` text of `ptp::Diagnostics`: the widest value it can
+/// print (every counter at u64::MAX, an i128 interval, a long reason string)
+/// stays under this, so the dump is not truncated in practice.
+const FOLLOWER_DUMP_CAP: usize = 1024;
+
+/// Allocation-free sink for the follower diagnostics text.
+#[derive(Clone, Copy)]
+struct FollowerDump {
+    bytes: [u8; FOLLOWER_DUMP_CAP],
+    len: u16,
+}
+
+impl FollowerDump {
+    /// `Debug` text of the follower counters, rendered into the fixed buffer.
+    fn of(diagnostics: &ptp::Diagnostics) -> Self {
+        struct Sink<'a>(&'a mut FollowerDump);
+        impl fmt::Write for Sink<'_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                let start = usize::from(self.0.len);
+                let end = start + text.len();
+                if end > FOLLOWER_DUMP_CAP {
+                    // Truncation only ever costs trailing diagnostics text.
+                    return Err(fmt::Error);
+                }
+                self.0.bytes[start..end].copy_from_slice(text.as_bytes());
+                self.0.len = end as u16;
+                Ok(())
+            }
+        }
+        let mut dump = Self {
+            bytes: [0; FOLLOWER_DUMP_CAP],
+            len: 0,
+        };
+        let _ = write!(Sink(&mut dump), "{diagnostics:?}");
+        dump
+    }
+
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+/// A grandmaster identity as the dash separated uppercase octets the line has
+/// always printed, without the per-line `Vec<String>` the pacer used to build.
+#[derive(Clone, Copy)]
+struct Gm(Option<[u8; 8]>);
+
+impl fmt::Display for Gm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(identity) = self.0 else {
+            return formatter.write_str("-");
+        };
+        for (index, octet) in identity.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str("-")?;
+            }
+            write!(formatter, "{octet:02X}")?;
+        }
+        Ok(())
+    }
+}
+
+/// How often the writer looks for a new snapshot. Ten times faster than the
+/// once-per-second publish on purpose: an equal period aliases the publish and
+/// drops a line whenever two snapshots fall inside one wait.
+const DIAG_POLL: Duration = Duration::from_millis(100);
+
+/// Longest the writer join may take at teardown. A writer blocked inside a
+/// stderr write is detached instead: a slow console must never hold up stop().
+const DIAG_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The pacer side of the diagnostics: a one-way mailbox plus the writer thread
+/// that drains it. Diagnostics off means no slot, no thread and no snapshot.
+///
+/// Dropping the sink without `stop()` (an early `?` return or a panic) closes the
+/// wake channel too, so the writer still exits; it is only not joined.
+struct DiagSink {
+    slot: Option<Arc<Mutex<Option<DiagSnapshot>>>>,
+    /// Closing this wakes the writer out of its poll wait; nothing is ever sent.
+    wake: Option<mpsc::Sender<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl DiagSink {
+    fn start(enabled: bool) -> Self {
+        if !enabled {
+            return Self {
+                slot: None,
+                wake: None,
+                writer: None,
+            };
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let (wake, wait) = mpsc::channel::<()>();
+        let spawned = {
+            let slot = Arc::clone(&slot);
+            thread::Builder::new()
+                .name("nsp-aes67-diagnostics".into())
+                .spawn(move || write_diagnostics(&slot, &wait))
+        };
+        match spawned {
+            Ok(writer) => Self {
+                slot: Some(slot),
+                wake: Some(wake),
+                writer: Some(writer),
+            },
+            Err(_) => {
+                // No helper thread: drop the diagnostics instead of moving the
+                // write back onto the pacer, which is exactly what must not
+                // happen. One startup line says why they are missing.
+                let _ = writeln!(
+                    io::stderr(),
+                    "nsp_aes67 diagnostics warning=writer_thread_unavailable"
+                );
+                Self {
+                    slot: None,
+                    wake: None,
+                    writer: None,
+                }
+            }
+        }
+    }
+
+    /// Called on the pacer thread once a second: no format, no allocation, no
+    /// blocking. A busy writer keeps the previous snapshot; the newer one wins.
+    fn publish(&self, snapshot: DiagSnapshot) {
+        let Some(slot) = self.slot.as_ref() else {
+            return;
+        };
+        if let Ok(mut slot) = slot.try_lock() {
+            *slot = Some(snapshot);
+        }
+    }
+
+    /// Teardown: close the writer's wait channel and join it, but never longer
+    /// than `DIAG_JOIN_TIMEOUT`.
+    fn stop(mut self) {
+        self.wake.take();
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        let deadline = Instant::now() + DIAG_JOIN_TIMEOUT;
+        while !writer.is_finished() {
+            if Instant::now() >= deadline {
+                // Detached: it exits on its own when the write returns.
+                return;
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+        let _ = writer.join();
+    }
+}
+
+/// The diagnostics writer: the only place that formats a line, allocates or
+/// touches stderr. It runs at below normal priority so a slow console costs the
+/// pacer nothing.
+fn write_diagnostics(slot: &Mutex<Option<DiagSnapshot>>, wait: &mpsc::Receiver<()>) {
+    if !thread_priority::below_normal() {
+        let _ = writeln!(
+            io::stderr(),
+            "nsp_aes67 diagnostics warning=thread_priority_unavailable"
+        );
+    }
+    let mut stderr = io::stderr();
+    loop {
+        match wait.recv_timeout(DIAG_POLL) {
+            // The session dropped the channel: nothing more to write.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // Poll tick, or a stray wake: take whatever the pacer published.
+            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+        let snapshot = match slot.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        let Some(snapshot) = snapshot else {
+            continue;
+        };
+        let text = snapshot.render();
+        // A broken stderr ends the thread instead of retrying every second.
+        if stderr.write_all(text.as_bytes()).is_err() {
+            break;
+        }
+        let _ = stderr.flush();
+    }
+}
+
+/// Drops the diagnostics thread below normal priority so its stderr write never
+/// competes with the pacer or the host audio thread.
+#[cfg(windows)]
+mod thread_priority {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> Handle;
+        fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
+    }
+
+    pub(super) fn below_normal() -> bool {
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 }
+    }
+}
+
+#[cfg(not(windows))]
+mod thread_priority {
+    /// Nothing to lower on this platform.
+    pub(super) fn below_normal() -> bool {
+        true
+    }
+}
 
 struct Network {
     ptp: PtpRuntime,
@@ -544,6 +898,12 @@ impl Network {
             .unwrap_or(0);
         let holdover_ns = i128::from(holdover_ms) * NS_PER_MS;
         let diagnostic = std::env::var("NSP_AES67_PTP_DIAGNOSTICS").as_deref() == Ok("1");
+        // Diagnostics are a background job: the pacer only publishes a plain
+        // snapshot once a second and a low-priority thread formats and writes it.
+        // A synchronous stderr write can block for hundreds of milliseconds (file
+        // system, AV scan on a redirected file), and on the pacer thread that
+        // stall shows up as dropped slots and audible gaps.
+        let diagnostics = DiagSink::start(diagnostic);
         // Fixed budget: an override could put seconds of stale audio on the wire.
         let max_catch_up = catch_up_slots(run.config.timing.slot_period_ns(), CATCH_UP_BUDGET_NS);
         let pacer = pacer::Pacer::new();
@@ -687,84 +1047,73 @@ impl Network {
                 } else {
                     "paused"
                 };
-                let c = *lock(&run.counters);
-                let mode = if c.timestamping == TimestampMode::Hardware as u32 {
+                let counters = *lock(&run.counters);
+                let timestamping = if counters.timestamping == TimestampMode::Hardware as u32 {
                     TimestampMode::Hardware
                 } else {
                     TimestampMode::Software
                 };
-                let unix_ns = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
                 let pcm = stream.pcm.take();
-                let ring_frames = lock(&run.audio).ring.frames();
                 let metrics = &stream.pacing;
                 let latency = metrics.wake_latency();
                 let samples = run.config.timing.samples_per_packet();
-                let _ = writeln!(
-                    io::stderr(),
-                    "nsp_aes67 pacing unix_ns={unix_ns} state={state} timer={} priority={} rate={} ptime_us={} samples_per_packet={} max_catch_up_slots={max_catch_up} packetsSent={} framesSent={} due_slots={} caught_up_slots={} dropped_slots={} max_wake_late_us={} p99_wake_late_us={} ring_dropped={} send_errors={} silent_packets={} ring_frames={} consumed_frames={} nonzero_frames={} peak_abs={:.3} nonzero_frames_total={} pacing={} clock_ppm={:.2} clock_mean_frames={:.1} clock_windows={} wake_p50_us={} wake_p90_us={} wake_p95_us={} wake_p99_us={} wake_real_max_us={} wake_samples={}",
-                    pacer.timer(),
-                    pacer.priority(),
-                    run.config.timing.sample_rate(),
-                    run.config.timing.packet_time_us(),
-                    samples,
-                    c.packets,
-                    c.packets.saturating_mul(u64::from(samples)),
-                    metrics.due_slots,
-                    metrics.caught_up_slots,
-                    metrics.dropped_slots,
-                    metrics.max_wake_late_us,
-                    latency.p99_us,
-                    c.dropped,
-                    metrics.send_errors,
-                    c.silent,
-                    ring_frames,
-                    pcm.consumed_frames,
-                    pcm.nonzero_frames,
-                    pcm.peak_abs,
-                    pcm.nonzero_frames_total,
-                    run.config.pacing.label(),
-                    stream.servo.ppm(),
-                    stream.servo.mean_frames(),
-                    stream.servo.windows(),
-                    latency.p50_us,
-                    latency.p90_us,
-                    latency.p95_us,
-                    latency.p99_us,
-                    latency.real_max_us,
-                    latency.samples,
-                );
-                let gm = status
-                    .gm
-                    .map(|gm| {
-                        gm.iter()
-                            .map(|octet| format!("{octet:02X}"))
-                            .collect::<Vec<_>>()
-                            .join("-")
-                    })
-                    .unwrap_or_else(|| "-".into());
-                let _ = writeln!(
-                    io::stderr(),
-                    "nsp_aes67 ptp unix_ns={unix_ns} state={state} mode={} role={} source={} gm={} domain={} time_traceable={} ptp_timescale={} reason={} timestamping={mode:?} offset_ns={} rate_ppm={} fit_rms_ns={} rms_limit_ns={} rate_limit_ppm={RATE_LIMIT_PPM} holdover_ms={holdover_ms} sap_interval_ms={} transitions={} {:?}",
-                    status.mode.as_str(),
-                    status.role.as_str(),
-                    status.source.as_str(),
-                    gm,
-                    status.domain,
-                    status.time_traceable,
-                    status.ptp_timescale,
-                    status.reason,
-                    c.offset_ns,
-                    c.rate_ppm,
-                    c.fit_rms_ns,
-                    fit_rms_limit_ns(mode),
-                    run.config.sap_interval.as_millis(),
-                    status.transitions,
-                    self.ptp.follower_diagnostics(),
-                );
-
+                // Publication only: no format, no allocation, no I/O and no
+                // blocking. The writer thread turns this into the two lines.
+                diagnostics.publish(DiagSnapshot {
+                    unix_ns: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos(),
+                    state,
+                    timer: pacer.timer(),
+                    priority: pacer.priority(),
+                    rate: run.config.timing.sample_rate(),
+                    ptime_us: run.config.timing.packet_time_us(),
+                    samples_per_packet: samples,
+                    max_catch_up,
+                    packets: counters.packets,
+                    frames: counters.packets.saturating_mul(u64::from(samples)),
+                    due_slots: metrics.due_slots,
+                    caught_up_slots: metrics.caught_up_slots,
+                    dropped_slots: metrics.dropped_slots,
+                    max_wake_late_us: metrics.max_wake_late_us,
+                    p99_wake_late_us: latency.p99_us,
+                    ring_dropped: counters.dropped,
+                    send_errors: metrics.send_errors,
+                    silent_packets: counters.silent,
+                    ring_frames: lock(&run.audio).ring.frames(),
+                    consumed_frames: pcm.consumed_frames,
+                    nonzero_frames: pcm.nonzero_frames,
+                    peak_abs: pcm.peak_abs,
+                    nonzero_frames_total: pcm.nonzero_frames_total,
+                    pacing: run.config.pacing.label(),
+                    clock_ppm: stream.servo.ppm(),
+                    clock_mean_frames: stream.servo.mean_frames(),
+                    clock_windows: stream.servo.windows(),
+                    wake_p50_us: latency.p50_us,
+                    wake_p90_us: latency.p90_us,
+                    wake_p95_us: latency.p95_us,
+                    wake_p99_us: latency.p99_us,
+                    wake_real_max_us: latency.real_max_us,
+                    wake_samples: latency.samples,
+                    ptp_mode: status.mode.as_str(),
+                    role: status.role.as_str(),
+                    source: status.source.as_str(),
+                    gm: status.gm,
+                    domain: status.domain,
+                    time_traceable: status.time_traceable,
+                    ptp_timescale: status.ptp_timescale,
+                    reason: status.reason,
+                    timestamping,
+                    offset_ns: counters.offset_ns,
+                    rate_ppm: counters.rate_ppm,
+                    fit_rms_ns: counters.fit_rms_ns,
+                    rms_limit_ns: fit_rms_limit_ns(timestamping),
+                    holdover_ms,
+                    sap_interval_ms: run.config.sap_interval.as_millis(),
+                    transitions: status.transitions,
+                    follower: FollowerDump::of(self.ptp.follower_diagnostics()),
+                });
                 next_log = now + 1_000 * NS_PER_MS;
             }
             if let Some(fit) = pacing_fit {
@@ -810,6 +1159,9 @@ impl Network {
             }
         };
         self.deactivate(run, &mut stream, false);
+        // Stopped here rather than inside the loop: any break, including an
+        // error return, must leave no writer thread behind.
+        diagnostics.stop();
         outcome
     }
 
@@ -1619,5 +1971,103 @@ mod tests {
         assert_eq!(session.stop(1000), 0);
         assert_eq!(session.poll().unwrap().kind, STOP_COMPLETE);
         assert!(lock(&session.worker).is_none());
+    }
+
+    #[test]
+    fn a_diagnostics_snapshot_renders_the_two_legacy_lines() {
+        let snapshot = DiagSnapshot {
+            unix_ns: 17,
+            state: "locked",
+            timer: "high_resolution_waitable_timer",
+            priority: "mmcss_pro_audio_high",
+            rate: 48_000,
+            ptime_us: 1_000,
+            samples_per_packet: 48,
+            max_catch_up: 2,
+            packets: 3,
+            frames: 144,
+            due_slots: 4,
+            caught_up_slots: 5,
+            dropped_slots: 6,
+            max_wake_late_us: 7,
+            p99_wake_late_us: 8,
+            ring_dropped: 9,
+            send_errors: 10,
+            silent_packets: 11,
+            ring_frames: 12,
+            consumed_frames: 13,
+            nonzero_frames: 14,
+            peak_abs: 0.5,
+            nonzero_frames_total: 15,
+            pacing: "low_latency",
+            clock_ppm: 1.5,
+            clock_mean_frames: 2.5,
+            clock_windows: 16,
+            wake_p50_us: 17,
+            wake_p90_us: 18,
+            wake_p95_us: 19,
+            wake_p99_us: 20,
+            wake_real_max_us: -21,
+            wake_samples: 22,
+            ptp_mode: "slave",
+            role: "listening",
+            source: "external-gm",
+            gm: Some([0xAE, 0x6F, 0x0D, 0xFF, 0xFE, 0x8E, 0x86, 0xFC]),
+            domain: 0,
+            time_traceable: true,
+            ptp_timescale: false,
+            reason: "following_external_gm",
+            timestamping: TimestampMode::Software,
+            offset_ns: 1.25,
+            rate_ppm: -2.5,
+            fit_rms_ns: 3.75,
+            rms_limit_ns: 2_000_000.0,
+            holdover_ms: 0,
+            sap_interval_ms: 30_000,
+            transitions: 2,
+            follower: FollowerDump::of(&ptp::Diagnostics::default()),
+        };
+        let text = snapshot.render();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "nsp_aes67 pacing unix_ns=17 state=locked timer=high_resolution_waitable_timer priority=mmcss_pro_audio_high rate=48000 ptime_us=1000 samples_per_packet=48 max_catch_up_slots=2 packetsSent=3 framesSent=144 due_slots=4 caught_up_slots=5 dropped_slots=6 max_wake_late_us=7 p99_wake_late_us=8 ring_dropped=9 send_errors=10 silent_packets=11 ring_frames=12 consumed_frames=13 nonzero_frames=14 peak_abs=0.500 nonzero_frames_total=15 pacing=low_latency clock_ppm=1.50 clock_mean_frames=2.5 clock_windows=16 wake_p50_us=17 wake_p90_us=18 wake_p95_us=19 wake_p99_us=20 wake_real_max_us=-21 wake_samples=22"
+        );
+        let ptp = lines.next().unwrap();
+        assert!(lines.next().is_none(), "one snapshot is exactly two lines");
+        assert!(ptp.starts_with(
+            "nsp_aes67 ptp unix_ns=17 state=locked mode=slave role=listening source=external-gm gm=AE-6F-0D-FF-FE-8E-86-FC domain=0 time_traceable=true ptp_timescale=false reason=following_external_gm timestamping=Software offset_ns=1.25 rate_ppm=-2.5 fit_rms_ns=3.75 rms_limit_ns=2000000 rate_limit_ppm=500 holdover_ms=0 sap_interval_ms=30000 transitions=2 "
+        ));
+        // The follower counters keep the exact `Debug` text of the struct.
+        assert!(ptp.ends_with(&format!("{:?}", ptp::Diagnostics::default())));
+    }
+
+    #[test]
+    fn the_follower_diagnostics_dump_is_the_exact_debug_text() {
+        let diagnostics = ptp::Diagnostics::default();
+        let dump = FollowerDump::of(&diagnostics);
+        assert_eq!(dump.text(), format!("{diagnostics:?}"));
+        assert!(
+            dump.text().len() < FOLLOWER_DUMP_CAP,
+            "the dump fits the buffer"
+        );
+    }
+
+    #[test]
+    fn a_grandmaster_identity_stays_dash_separated_uppercase_octets() {
+        assert_eq!(Gm(None).to_string(), "-");
+        assert_eq!(
+            Gm(Some([0xAE, 0x6F, 0x0D, 0xFF, 0xFE, 0x8E, 0x86, 0xFC])).to_string(),
+            "AE-6F-0D-FF-FE-8E-86-FC"
+        );
+    }
+
+    #[test]
+    fn the_ten_ms_catch_up_budget_still_caps_the_burst_at_two_slots() {
+        // 10 ms absorbs a late wake-up at 1 ms and at 4 ms ptime alike, and the
+        // two-slot clamp keeps the burst from growing with the budget.
+        assert_eq!(CATCH_UP_BUDGET_NS, 10 * NS_PER_MS);
+        assert_eq!(catch_up_slots(1_000_000, CATCH_UP_BUDGET_NS), 2);
+        assert_eq!(catch_up_slots(4_000_000, CATCH_UP_BUDGET_NS), 2);
     }
 }
