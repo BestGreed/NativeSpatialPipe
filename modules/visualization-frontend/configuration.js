@@ -164,7 +164,7 @@ function render(){
   ptime.addEventListener('change',replan);
  }
  const session=working.outputBackend==='aes67'?group('会话与渲染'):body;
- field(session,'mediaFoundation.enabled','启用 Media Foundation 播放适配','checkbox',null,'仅影响 Playback 的 MF 时间戳对齐；AES67 输出同样可开启。');
+ field(body,'mediaFoundation.enabled','启用 Media Foundation 播放适配','checkbox');
  const sourcePolicies=[{value:'fixed',label:'固定源流'},{value:'unified',label:'空间流与普通 PCM 统一输入',disabled:working.renderer==='lira'}];
  if(supportsActiveSource(working.outputBackend))sourcePolicies.unshift({value:'active',label:'自动跟随活动流'});
  field(session,'sourcePolicy','选流方式','text',sourcePolicies,working.outputBackend==='aes67'?'AES67 默认使用固定源流。':'');
