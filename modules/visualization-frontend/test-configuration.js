@@ -60,7 +60,7 @@ mixed.outputBackend='asio';
 assert.equal(updateSourceSelection(mixed,'aoip').sourcePolicy,'unified');
 for(const backend of ['aes67','aoip','asio','wasapi']){
  const network=backend==='aoip';
- assert.equal(prepare({...original,outputBackend:backend},'playback').sourcePolicy,backend==='aoip'?'active':'fixed');
+ assert.equal(prepare({...original,outputBackend:backend},'playback').sourcePolicy,'fixed');
  for(const policy of ['active','fixed','unified']){
   const expected=policy==='active'&&!network?'fixed':policy;
   assert.equal(prepare({...original,outputBackend:backend,sourcePolicy:policy},'playback').sourcePolicy,expected);
@@ -186,9 +186,13 @@ assert.equal(withUserData.aes67.flows,undefined,'empty placeholder rows are not 
 assert.equal(finish({...asioBase,outputBackend:'asio',outputLayout:'5.1.2',aes67:{...aes67Defaults,flows:structuredClone(placeholderFlows)}}).aes67,undefined,'an untouched placeholder is removed');
 assert.equal(aes67HasUserData({...aes67Defaults}),false);
 assert.equal(aes67HasUserData({...aes67Defaults,name:'NSP-Studio'}),true);
-// An inactive 16ch block follows a forced 7.1.4 layout (12ch).
+// A hidden network plan survives an unrelated WASAPI layout.
 const stale=prepare({...asioBase,outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,aes67:{...aes67Defaults,srcInterfaceIp:'192.0.2.63',flows:[{destIp:'239.1.0.1',port:5004,channels:16,channelOffset:0,payloadType:96}]}},'playback');
-assert.deepEqual(stale.aes67.flows.map(flow=>flow.channels),[8,4]);
+assert.deepEqual(stale.aes67.flows.map(flow=>flow.channels),[16]);
+assert.deepEqual(validateAes67(stale),[]);
+const slow=prepare({...asioBase,outputBackend:'aes67',outputLayout:'7.1.4',aes67:{ptimeUs:4000,groupBase:'239.69.7.1',srcInterfaceIp:'192.0.2.63'}},'playback');
+assert.deepEqual(slow.aes67.flows.map(flow=>flow.channels),[2,2,2,2,2,2]);
+assert.deepEqual(validateAes67(slow),[]);
 assert.equal(finish(prepare({...asioBase,outputBackend:'aes67',outputLayout:'5.1.2',aes67},'playback')).aes67.sampleRate,undefined,'the saved block carries no sample-rate mirror');
 // The 48 kHz media rate is implicit for AES67/native AoIP/WASAPI; only ASIO
 // keeps the device-dependent sample rate.

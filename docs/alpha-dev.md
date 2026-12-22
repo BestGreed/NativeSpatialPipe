@@ -1,25 +1,22 @@
 # Source provenance
 
-The current source-refresh candidate takes its implementation from source
-revision `e136b6e`. It advances the existing public
-history; it does not import the development repository's Git history. Its
-starting public revision is `cf9badb`.
+[ModerRAS](https://github.com/ModerRAS) contributed the AES67 sender in
+[PR #1](https://github.com/BestGreed/NativeSpatialPipe/pull/1). The public
+history retains the original commits through `f895635`. The integration
+uses public `9e1a01e` as its starting point and takes the AES67 changes
+from development revision `2730dbf`. The capture profile from
+[PR #3](https://github.com/BestGreed/NativeSpatialPipe/pull/3) remains in place.
 
-The [source manifest](core-source-manifest.json) records normalized file hashes,
-source hashes for implementation files, explicit public adaptations and the
-public baseline for independently maintained files. CRLF is normalized to LF;
-other bytes are preserved. The recorded source revision is provenance, not a
-promise that the corresponding development commit is available here.
+The [source manifest](core-source-manifest.json) records each shipped file's
+SHA-256 after normalizing CRLF to LF. For shared implementation files,
+`sourcePath` and `sourceSha256` identify the input before public adaptations.
+A file's own `sourceRevision` overrides the default revision. The three
+unchanged PCM capture files with that override retain their earlier source
+baseline. Development revisions may be unavailable in the public repository.
 
-Public endpoint preparation uses Windows-native support. Extra AudioSrv format
-enumeration is omitted from source, build and public menu controls. The native
-capture controller retains its audiodg path. These adaptations do not change
-the shared capture, recovery, rendering or output algorithms.
+Public guides and CI are maintained in this repository. Endpoint preparation
+uses the Windows-native path. Extra AudioSrv enumeration stays outside the
+public build and menus.
 
-The earlier unified import was public `5a3cb85`; public `cf9badb` maintains the
-English documentation independently. This refresh preserves that structure and
-updates it against the cleaned candidate rather than copying internal reports.
-
-See [development](development.md), [CI scope](ci.md), [release preparation](release.md)
-and [license scope](../LICENSING.md). The candidate's verification status must
-be recorded separately from historical performance observations.
+See [development](development.md), [CI scope](ci.md),
+[release preparation](release.md) and [license scope](../LICENSING.md).

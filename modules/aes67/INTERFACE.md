@@ -15,7 +15,9 @@ See [playback settings](../../docs/aes67-output.md) and the
    before binding the output pool. Startup requires PTP lock.
 3. Submit interleaved float32 PCM through `nsp_aes67_submit_leased`.
    On success the DLL releases the lease once before returning. A negative
-   result leaves the lease with the caller.
+   result leaves the lease with the caller. On `QUEUE_FULL`, the sender
+   counts dropped frames and the Zig adapter returns the lease once so the
+   writer can deliver the next block. Other errors propagate to the writer.
 4. Poll `nsp_aes67_poll_lifecycle_event` for operational events.
    Treat `SENDER_EXITED` as a failed session. The module handles clock loss.
 5. Finish the bound writer before stopping the sender. Check `STOP_COMPLETE`

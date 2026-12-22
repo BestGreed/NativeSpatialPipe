@@ -275,7 +275,7 @@ pub const Config = struct {
         // An inactive AES67 block is transport state kept for the next AES67
         // session; the editor may leave it incomplete while another backend is
         // selected (P2-24), so it is validated only when AES67 is active. The
-        // web save path still materializes destinations before validation.
+        // web save path follows the same rule when expanding destinations.
         if (self.aes67) |settings| if (aes67) {
             if (settings.ptp) |ptp| try ptp.validate();
             _ = try @import("aes67_config.zig").prepare(settings, core.labels.len);

@@ -967,6 +967,8 @@ fn windows_product_dll_exports_and_loads() {
         assert_eq!(close(handle, 1000), 0);
         assert_ne!(FreeLibrary(module), 0);
     }
+}
+
 #[test]
 fn appended_abi_revision_is_reserved_and_reports_slave_only() {
     assert_eq!(mem::size_of::<ConfigV3>(), 160);
@@ -977,9 +979,8 @@ fn appended_abi_revision_is_reserved_and_reports_slave_only() {
     v3.base.base.struct_size = mem::size_of::<ConfigV3>() as u32;
     // Zeroed bytes mean the pre-existing slave behavior: accepted.
     let config = unsafe { super::config(v3.cast()) }.unwrap();
-    assert_eq!(config.ptp.domain, 0);
+    assert_eq!(config.ptp.domain, 19);
     // Any non-zero reserved byte is an old GM/auto/local caller: rejected.
     v3.reserved = [1; 16];
     assert!(unsafe { super::config(v3.cast()) }.is_none());
-}
 }

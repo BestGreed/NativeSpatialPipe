@@ -1129,4 +1129,5 @@ AES67 至少需要填写流 1 的目标地址=AES67 needs a flow-1 destination a
 自动生成=automatic
 软件时间戳=software timestamp
 固定参数：48 kHz · L24 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。=Fixed values: 48 kHz · L24 · multicast TTL 32 · SSRC automatic · software timestamp.
+固定参数：48 kHz · L16 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。=Fixed values: 48 kHz · L16 · multicast TTL 32 · SSRC automatic · software timestamp.
 `.trim().split('\n').map(line=>{const at=line.indexOf('=');return [line.slice(0,at).trim(),line.slice(at+1).trim()];})));

@@ -581,7 +581,7 @@
           "description": "The sender follows an external grandmaster and always uses software timestamping.",
           "properties": {
             "domain": { "type": "integer", "minimum": 0, "maximum": 127, "default": 0 },
-            "lockTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000, "default": 5000 }
+            "lockTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000, "default": 10000 }
           }
         },
         "ptpDomain": {

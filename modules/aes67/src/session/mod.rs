@@ -341,10 +341,10 @@ impl Session {
                 0
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = join.join();
+                run.cancel.store(true, Ordering::Release);
                 *lock(&self.audio_handle) = None;
-                *lock(&self.last) = *lock(&run.counters);
+                // close() retains ownership until the worker and its helpers exit.
+                *worker = Some(Worker { join, run });
                 LOCK_TIMEOUT
             }
             response => {
@@ -757,15 +757,8 @@ impl fmt::Display for Gm {
 /// drops a line whenever two snapshots fall inside one wait.
 const DIAG_POLL: Duration = Duration::from_millis(100);
 
-/// Longest the writer join may take at teardown. A writer blocked inside a
-/// stderr write is detached instead: a slow console must never hold up stop().
-const DIAG_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// The pacer side of the diagnostics: a one-way mailbox plus the writer thread
 /// that drains it. Diagnostics off means no slot, no thread and no snapshot.
-///
-/// Dropping the sink without `stop()` (an early `?` return or a panic) closes the
-/// wake channel too, so the writer still exits; it is only not joined.
 struct DiagSink {
     slot: Option<Arc<Mutex<Option<DiagSnapshot>>>>,
     /// Closing this wakes the writer out of its poll wait; nothing is ever sent.
@@ -823,23 +816,16 @@ impl DiagSink {
             *slot = Some(snapshot);
         }
     }
+}
 
-    /// Teardown: close the writer's wait channel and join it, but never longer
-    /// than `DIAG_JOIN_TIMEOUT`.
-    fn stop(mut self) {
+impl Drop for DiagSink {
+    fn drop(&mut self) {
+        // stop/close bound the wait for this worker. Never report completion
+        // while a detached writer could still execute code in the DLL.
         self.wake.take();
-        let Some(writer) = self.writer.take() else {
-            return;
-        };
-        let deadline = Instant::now() + DIAG_JOIN_TIMEOUT;
-        while !writer.is_finished() {
-            if Instant::now() >= deadline {
-                // Detached: it exits on its own when the write returns.
-                return;
-            }
-            thread::sleep(Duration::from_micros(200));
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
         }
-        let _ = writer.join();
     }
 }
 
@@ -999,7 +985,7 @@ impl Network {
         let mut deadline = Instant::now() + run.config.lock_timeout;
         let mut last_status = self.ptp.status();
         let mut last_role = last_status.role;
-        let outcome = loop {
+        let outcome = 'sender: loop {
             if run.cancel.load(Ordering::Acquire) {
                 break Ok(());
             }
@@ -1075,13 +1061,16 @@ impl Network {
                             (old.ptp_ns(now) - fit.ptp_ns(now)).abs() <= NS_PER_MS
                         });
                     self.activate(run, &mut stream, media, reference, now, preserve_grid);
-                    stream.holdover_until = None;
                     log_transition = true;
                     self.update_clock(run, now, fit, media);
                     if let Some(tx) = startup.take() {
                         event(events, STARTED, Failure::new(0));
                         let _ = tx.send(Ok(()));
                     }
+                }
+                // Re-locking to the same GM also ends this holdover window.
+                if stream.holdover_until.take().is_some() {
+                    log_transition = true;
                 }
                 stream.last_fit = Some(fit);
                 self.update_clock(run, now, fit, media);
@@ -1195,12 +1184,14 @@ impl Network {
                     stream.pacing.batch(&batch, lead);
                     self.drop_backlog(run, &stream, batch.dropped);
                     for slot in batch.slot_range() {
-                        self.send_interval(
+                        if let Err(failure) = self.send_interval(
                             run,
                             &mut stream,
                             stream_timestamp(run, slot),
                             diagnostic,
-                        )?;
+                        ) {
+                            break 'sender Err(failure);
+                        }
                     }
                 }
                 let deadline = stream.grid.next_ns() - lead;
@@ -1227,9 +1218,6 @@ impl Network {
             }
         };
         self.deactivate(run, &mut stream, false);
-        // Stopped here rather than inside the loop: any break, including an
-        // error return, must leave no writer thread behind.
-        diagnostics.stop();
         outcome
     }
 

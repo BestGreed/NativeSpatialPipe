@@ -143,7 +143,7 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
         .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
 /// Fills missing per-flow AES67 destination fields with the documented
-/// deterministic rule (docs/aes67-output.md). Flow 0's explicit destIp is the
+/// deterministic rule (modules/aes67/INTERFACE.md). Flow 0's explicit destIp is the
 /// allocation base - the one address the user typed: flow k derives
 /// base + k for multicast (allocateFlowGroup, one group per stream) or reuses
 /// the same host for unicast. Missing ports default to the AES67 5004 for
@@ -157,6 +157,8 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
 /// so hand-edited files cannot rely on this rule.
 fn materializeAes67Flows(config: *u.Value, arena: std.mem.Allocator) !void {
     if (config.* != .object) return;
+    const output_backend = (try fieldString(&config.object, "outputBackend")) orelse return;
+    if (!std.mem.eql(u8, output_backend, "aes67")) return;
     const aes67_entry = config.object.getPtr("aes67") orelse return;
     if (aes67_entry.* != .object) return;
     const flows_entry = aes67_entry.object.getPtr("flows") orelse return;

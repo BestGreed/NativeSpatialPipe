@@ -310,8 +310,8 @@ pub const Pipeline = struct {
     }
     pub fn bindAes67(self: *Pipeline, processing: @import("output_processing.zig").Config, submit_leased: *const @TypeOf(@import("output_stream.zig").publishPool), session: *anyopaque) !void {
         // The pool writer owns the lease until submit accepts it. AES67 copies
-        // PCM and releases the token synchronously on success. On rejection,
-        // the pool writer releases it. Finish the writer before closing the
+        // PCM and releases the token synchronously on success. Interop handles
+        // a full ring. Other errors leave release to the pool writer. Finish the writer before closing the
         // session or unloading the callback DLL.
         try self.bindPoolOutput(processing, submit_leased, session);
     }

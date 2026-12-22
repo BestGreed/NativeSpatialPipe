@@ -122,8 +122,8 @@ int nsp_aes67_close(NspAes67 *session, uint32_t join_timeout_ms);
  * - pcm holds frames * channels floats valid for the call; the module never
  *   retains the pointer.
  * - first_frame is the host frame index on the session's continuous timeline;
- *   it must not regress. tail tells how many frames at the end of pcm belong to
- *   frames already sent, so a late block is trimmed instead of replayed.
+ *   it must not regress. tail is a 0/1 end-of-stream marker. The ring
+ *   uses first_frame to identify late audio.
  * - token == NULL returns NSP_AES67_INVALID (-22).
  * - Return 0 transfers ownership: the module calls release_fn(token) exactly
  *   once, synchronously, after copying or accounting for the frames. A negative

@@ -198,7 +198,7 @@ try{
  assert.equal(input('sourcePolicy').value,'unified');
  assert.ok(!input('sourcePolicy').children.some(option=>option.value==='active'));
  assert.equal(input('aes67.ptp.domain').value,'0');
- assert.equal(input('aes67.ptp.lockTimeoutMs').value,'5000');
+ assert.equal(input('aes67.ptp.lockTimeoutMs').value,'10000');
  const blocked=saves;await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(saves,blocked,'invalid empty AES67 destination must not be saved');
  assert.match(element('result').textContent,/(校验未通过|validation failed)/i);
@@ -213,7 +213,7 @@ try{
  assert.equal(saves,blocked+1);
  assert.equal(playback.outputBackend,'aes67');
  assert.equal(playback.sourcePolicy,'fixed');
- assert.equal(playback.aes67.ptp.lockTimeoutMs,5000);
+ assert.equal(playback.aes67.ptp.lockTimeoutMs,10000);
  assert.equal(playback.aes67.ptp.timestamping,undefined,'timestamping is not saved');
  await element('configForm').listeners.submit({preventDefault(){}});
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -334,9 +334,6 @@ assert.deepEqual(playback.aes67.flows.map(flow=>flow.channels),[8,8]);
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  assert.equal(input('sourcePolicy').value,'fixed');
  assert.ok(!input('sourcePolicy').children.some(option=>option.value==='active'));
- // P2-25 (inactive AES67 flows following a forced layout change) is covered by
- // the model test; the page test below proves the PUT stub validates like the
- // scheduler instead of echoing every client body back as valid.
  // P2-23: the stub rejects a request the scheduler would reject, instead of
  // echoing every client body back as valid.
  const rejected=await globalThis.fetch('/api/web/config/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:'fixture-revision',config:{...playback,outputBackend:'aes67',sampleRate:48000,aes67:{flows:[{destIp:'192.0.2.20',port:5006,channels:8,channelOffset:0}]}}})});

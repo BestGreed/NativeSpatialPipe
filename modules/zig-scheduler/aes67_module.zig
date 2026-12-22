@@ -1,5 +1,5 @@
-//! Control-plane adapter for the standalone AES67 DLL. The native pool calls
-//! the module directly. This file never touches PCM or network resources.
+//! Session control and lease handoff for the standalone AES67 DLL.
+//! The adapter never reads PCM or manages network resources.
 const std = @import("std");
 const u = @import("common.zig");
 const settings = @import("aes67_config.zig");
@@ -65,51 +65,6 @@ comptime {
 }
 
 const Event = extern struct { kind: u32, code: i32, detail: i32 };
-/// Mirror of session::Counters from the Rust DLL (nsp_aes67_counters).
-const Counters = extern struct {
-    packets: u64,
-    silent: u64,
-    dropped: u64,
-    late: u64,
-    errors: u64,
-    bytes: u64,
-    locked: u32,
-    timestamping: u32,
-    offset_ns: f64,
-    rate_ppm: f64,
-    fit_rms_ns: f64,
-};
-/// Mirror of abi::PtpStatusV1 (nsp_aes67_ptp_status).
-const PtpStatus = extern struct {
-    mode: u32,
-    role: u32,
-    source: u32,
-    domain: u32,
-    time_traceable: u32,
-    ptp_timescale: u32,
-    gm_identity: [8]u8,
-    reason: [32]u8,
-    transitions: u64,
-    reserved: u32,
-};
-/// Mirror of abi::RingStatsV1 (nsp_aes67_ring_stats, EXTENSION export).
-const RingStats = extern struct {
-    resyncs: u64,
-    queued_frames: u64,
-    capacity_frames: u64,
-    reserved: u64,
-};
-comptime {
-    if (@sizeOf(Counters) != 80) @compileError("AES67 Counters ABI mirror must stay 80 bytes");
-    if (@sizeOf(PtpStatus) != 80) @compileError("AES67 PtpStatus ABI mirror must stay 80 bytes");
-    if (@sizeOf(RingStats) != 32) @compileError("AES67 RingStats ABI mirror must stay 32 bytes");
-}
-/// Counters and PTP status are optional exports: a DLL built before they were
-/// added keeps working, the diagnostics simply report null.
-pub const Diagnostics = struct {
-    counters: ?Counters,
-    ptp: ?PtpStatus,
-};
 /// modules/aes67 abi::Timestamping::Software.
 const abi_timestamping_software: u32 = 1;
 const started_event = 1;
@@ -119,41 +74,19 @@ const ptp_lost_event = 4;
 const join_timeout = -6;
 const unspecified_ip = [4]u8{ 0, 0, 0, 0 };
 
-/// Timing wrapper around the DLL submit callback. The pipeline hands PCM over
-/// in 480-frame blocks (10 ms); recording the gap between blocks is the only
-/// measurement that says whether one packet of prebuffer is enough or the
-/// producer is routinely late.
+const queue_full = -7;
 pub const Interop = struct {
-    pub const Submit = *const @TypeOf(@import("output_stream.zig").publishPool);
-    pub const Timing = struct { blocks: u64, late_blocks: u64, min_gap_ns: u64, max_gap_ns: u64 };
-
     handle: *anyopaque,
-    submit_fn: Submit,
-    expected_gap_ns: u64,
-    blocks: u64 = 0,
-    late_blocks: u64 = 0,
-    min_gap_ns: u64 = std.math.maxInt(u64),
-    max_gap_ns: u64 = 0,
-    last: ?std.time.Instant = null,
+    submit_fn: *const @TypeOf(@import("output_stream.zig").publishPool),
 
     pub fn submit(context: ?*anyopaque, first_frame: u64, pcm: [*]const f32, frames: u32, channels: u32, tail: u32, token: ?*anyopaque, release_fn: @import("output_stream.zig").Stream.Release) callconv(.C) c_int {
         const self: *Interop = @ptrCast(@alignCast(context orelse return -22));
-        if (tail == 0) {
-            if (std.time.Instant.now()) |now| {
-                if (self.last) |last| {
-                    const gap = now.since(last);
-                    // A gap past one second is a pause, not producer jitter.
-                    if (gap < std.time.ns_per_s) {
-                        self.blocks += 1;
-                        self.min_gap_ns = @min(self.min_gap_ns, gap);
-                        self.max_gap_ns = @max(self.max_gap_ns, gap);
-                        if (gap > self.expected_gap_ns + std.time.ns_per_ms) self.late_blocks += 1;
-                    }
-                }
-                self.last = now;
-            } else |_| {}
-        }
-        return self.submit_fn(self.handle, first_frame, pcm, frames, channels, tail, token, release_fn);
+        const result = self.submit_fn(self.handle, first_frame, pcm, frames, channels, tail, token, release_fn);
+        if (result != queue_full) return result;
+        // The DLL counted the dropped frames but rejected the lease. Return
+        // it once here and let the writer submit the next live block.
+        release_fn(token);
+        return 0;
     }
 };
 pub const Session = struct {
@@ -163,22 +96,14 @@ pub const Session = struct {
     const Retire = *const fn (*anyopaque, u32) callconv(.C) c_int;
     const Poll = *const fn (*anyopaque, *Event) callconv(.C) c_int;
     const Submit = *const @TypeOf(@import("output_stream.zig").publishPool);
-    const CountersFn = *const fn (*anyopaque, *Counters) callconv(.C) c_int;
-    const PtpStatusFn = *const fn (*anyopaque, *PtpStatus) callconv(.C) c_int;
-    const RingStatsFn = *const fn (*anyopaque, *RingStats) callconv(.C) c_int;
-
     lib: std.DynLib,
     handle: *anyopaque,
     start_fn: Start,
     stop_fn: Retire,
     close_fn: Retire,
     poll_fn: Poll,
-    submit_leased: Submit,
-    counters_fn: ?CountersFn = null,
-    ptp_status_fn: ?PtpStatusFn = null,
-    ring_stats_fn: ?RingStatsFn = null,
     stop_timeout_ms: u32,
-    interop: Interop,
+    interop: *Interop,
     started: bool = false,
     failed: bool = false,
     stopped: bool = false,
@@ -277,10 +202,6 @@ pub const Session = struct {
         const close_fn = try u.symbol(Retire, &lib, "nsp_aes67_close");
         const poll_fn = try u.symbol(Poll, &lib, "nsp_aes67_poll_lifecycle_event");
         const submit_leased = try u.symbol(Submit, &lib, "nsp_aes67_submit_leased");
-        // Optional observability exports: older DLLs lack them.
-        const counters_fn = lib.lookup(CountersFn, "nsp_aes67_counters");
-        const ptp_status_fn = lib.lookup(PtpStatusFn, "nsp_aes67_ptp_status");
-        const ring_stats_fn = lib.lookup(RingStatsFn, "nsp_aes67_ring_stats");
         var handle: ?*anyopaque = null;
         try check("create", create(&handle));
         const session = handle orelse return error.Aes67MissingHandle;
@@ -288,12 +209,13 @@ pub const Session = struct {
         // here, and the original error remains the startup result.
         errdefer _ = close_fn(session, playback.drainTimeoutMs);
         try check("configure", configure(session, &config));
-        const block_frames: u64 = @import("output_stream.zig").Stream.frames;
+        // A writer that has not joined can outlive the stack frame in host.run.
+        // Keep the callback context alive with the DLL until close succeeds.
+        const interop = try u.a.create(Interop);
+        interop.* = .{ .handle = session, .submit_fn = submit_leased };
         return .{ .lib = lib, .handle = session, .start_fn = start_fn, .stop_fn = stop_fn, .close_fn = close_fn,
-            .poll_fn = poll_fn, .submit_leased = submit_leased, .counters_fn = counters_fn,
-            .ptp_status_fn = ptp_status_fn, .ring_stats_fn = ring_stats_fn, .stop_timeout_ms = playback.drainTimeoutMs,
-            .interop = .{ .handle = session, .submit_fn = submit_leased,
-                .expected_gap_ns = block_frames * std.time.ns_per_s / prepared.sample_rate } };
+            .poll_fn = poll_fn, .stop_timeout_ms = playback.drainTimeoutMs,
+            .interop = interop };
     }
 
     pub fn start(self: *Session) !void {
@@ -302,42 +224,8 @@ pub const Session = struct {
         try self.checkRunning();
     }
 
-    /// Counters plus PTP status, for the host's periodic diagnostics file.
-    /// Both exports are optional so a pre-diagnostics DLL still opens.
-    pub fn diagnostics(self: *Session) !Diagnostics {
-        return .{
-            .counters = if (self.counters_fn) |function| blk: {
-                var counters = std.mem.zeroes(Counters);
-                if (function(self.handle, &counters) != 0) return error.Aes67DiagnosticsUnavailable;
-                break :blk counters;
-            } else null,
-            .ptp = if (self.ptp_status_fn) |function| blk: {
-                var status = std.mem.zeroes(PtpStatus);
-                // STATE means no PTP status exists yet (before start); null is
-                // the honest value, not an error.
-                if (function(self.handle, &status) != 0) break :blk null;
-                break :blk status;
-            } else null,
-        };
-    }
-
-
     pub fn interopContext(self: *Session) *anyopaque {
-        return @ptrCast(&self.interop);
-    }
-
-    /// Ring health from the DLL (re-anchors, queue depth). Optional export.
-    pub fn ringStats(self: *Session) ?RingStats {
-        const function = self.ring_stats_fn orelse return null;
-        var stats = std.mem.zeroes(RingStats);
-        if (function(self.handle, &stats) != 0) return null;
-        return stats;
-    }
-
-    pub fn timing(self: *const Session) Interop.Timing {
-        return .{ .blocks = self.interop.blocks, .late_blocks = self.interop.late_blocks,
-            .min_gap_ns = if (self.interop.min_gap_ns == std.math.maxInt(u64)) 0 else self.interop.min_gap_ns,
-            .max_gap_ns = self.interop.max_gap_ns };
+        return @ptrCast(self.interop);
     }
 
     pub fn checkRunning(self: *Session) !void {
@@ -359,10 +247,7 @@ pub const Session = struct {
                     std.log.err("AES67 sender exited (code {d}, detail {d})", .{ event.code, event.detail });
                 },
                 stop_complete_event => self.stopped = true,
-                // PTP_LOST is emitted when holdover starts; RTP keeps flowing
-                // until the holdover deadline expires. The old text claimed RTP
-                // had already stopped and misled field diagnosis.
-                ptp_lost_event => std.log.warn("AES67 PTP lock lost; RTP continues through holdover until its deadline", .{}),
+                ptp_lost_event => std.log.warn("AES67 PTP lock lost", .{}),
                 else => {},
             }
         }
@@ -384,6 +269,7 @@ pub const Session = struct {
         while (true) {
             const result = self.close_fn(self.handle, self.stop_timeout_ms);
             if (result == 0) {
+                u.a.destroy(self.interop);
                 self.lib.close();
                 return;
             }
@@ -407,17 +293,6 @@ test "prebuffer is expressed in milliseconds for every packet time" {
     try std.testing.expectEqual(@as(u32, 10), prebufferMilliseconds(480, 48_000));
     try std.testing.expectEqual(@as(u32, 1), prebufferMilliseconds(48, 48_000));
     try std.testing.expectEqual(@as(u32, 10), prebufferMilliseconds(960, 96_000));
-}
-
-test "diagnostics ABI mirrors the Rust Counters/PtpStatus layouts" {
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(Counters));
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Counters, "packets"));
-    try std.testing.expectEqual(@as(usize, 40), @offsetOf(Counters, "bytes"));
-    try std.testing.expectEqual(@as(usize, 56), @offsetOf(Counters, "offset_ns"));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(PtpStatus));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(PtpStatus, "gm_identity"));
-    try std.testing.expectEqual(@as(usize, 32), @offsetOf(PtpStatus, "reason"));
-    try std.testing.expectEqual(@as(usize, 64), @offsetOf(PtpStatus, "transitions"));
 }
 
 fn check(operation: []const u8, code: c_int) !void {

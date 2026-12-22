@@ -404,9 +404,6 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const wasapi_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"wasapi")) settings.value.wasapi else null) else null;
     const aes67_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"aes67")) settings.value.aes67 else null) else null;
     var aes67: ?aes67_module.Session = null;
-    var aes67_source: ?usize = null;
-    // Pipeline the AES67 callback is bound to (session stream or, when
-    // pcmCapture.routeToOutput is set, the PCM capture pipeline).
     var aes67_pipeline: ?*@TypeOf(pipelines[0]) = null;
     var wasapi:?@import("wasapi_control.zig").Session=null;
     const wasapi_source:usize=if(desktop) |settings| @intCast(settings.value.sourceStream) else 0;
@@ -462,9 +459,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     }
     defer if (aes67) |*session| {
         var safe_to_close = true;
-        const target: ?*@TypeOf(pipelines[0]) = aes67_pipeline orelse
-            (if (aes67_source) |source| &pipelines[source] else null);
-        if (target) |pipeline| {
+        if (aes67_pipeline) |pipeline| {
             // Only a joined writer proves that the DLL callback is no longer
             // reachable. Before capture starts, this host can join it directly.
             // Every wait is bounded: a stuck capture side must not turn process
@@ -499,16 +494,11 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const settings = desktop.?.value;
         const source: usize = settings.sourceStream;
         if (source >= pipelines.len) return error.InvalidAes67Stream;
-        // Respect pcmCapture.routeToOutput like the WASAPI branch: the AES67
-        // callback then consumes the PCM capture pipeline instead of the
-        // session stream, and teardown joins whichever pipeline it bound.
-        const route_pcm = pcm_settings != null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput;
-        const target = if (route_pcm) &pcm.?.pipeline.? else &pipelines[source];
+        const target = &pipelines[source];
         aes67 = try aes67_module.Session.open(root, settings);
         try aes67.?.start();
         try target.bindAes67(settings.processingConfig(), &aes67_module.Interop.submit, aes67.?.interopContext());
         aes67_pipeline = target;
-        if (!route_pcm) aes67_source = source;
     }
     if (if(aoip_enabled or wasapi_profile!=null or aes67_profile!=null) @as(?[]const u8,null) else if(desktop) |settings| @as(?[]const u8,settings.value.driver) else u.option(args, "--asio-driver")) |driver| {
         const device_dll = if(desktop) |settings| settings.value.asioDll else u.option(args, "--asio-dll") orelse return error.AsioDllRequired;
@@ -729,31 +719,6 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         }
         c.Sleep(100);
     }
-    // NSP_AES67_PTP_DIAGNOSTICS=1 adds the render and PCM capture latency
-    // percentiles next to the AES67 summary below (same env var as the
-    // sender's own pacing lines). The PCM histogram lives inside the ingress
-    // DLL, so snapshot it before stopAndFinish() unloads the handles.
-    const diagnostics_env = std.process.getEnvVarOwned(u.a, "NSP_AES67_PTP_DIAGNOSTICS") catch null;
-    defer if (diagnostics_env) |value| u.a.free(value);
-    const ptp_diagnostics = if (diagnostics_env) |value| std.mem.eql(u8, value, "1") else false;
-    var pcm_latency = @import("pcm_capture.zig").LatencyStats{};
-    var render_latency = RenderLatency{};
-    if (ptp_diagnostics) {
-        if (pcm) |*session| pcm_latency = session.latency();
-        // shutdown() below finishes and unloads the render pipelines, so the
-        // render distribution is snapshotted here, next to the PCM one.
-        if (unified) {
-            var buffer: [4096]u8 = undefined;
-            if (pipelines[0].unifiedStats(&buffer)) |parsed| {
-                defer parsed.deinit();
-                render_latency = renderLatency(parsed.value);
-            } else |_| {}
-        }
-    }
-    // The two diagnostic lines are printed here, right after the snapshot and
-    // before any teardown: a failed stop or a failed pipeline validation used to
-    // return early and swallow them, which is exactly when they are most needed.
-    if (ptp_diagnostics) logLatencyDiagnostics(render_latency, pcm_latency);
     if (pcm) |*session| session.stopAndFinish();
     try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
     if(wasapi) |*session| {
@@ -765,73 +730,10 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (session.stream.snapshot().failure != null) return error.AsioOutputFailed;
     }
     if (aes67) |*session| {
-        // Session summary only; the sender writes no per-second diagnostics file.
-        logAes67Summary(session);
         try session.stop();
         if (aes67_poll_failure) |err| return err;
         if (session.failed) return error.Aes67OutputFailed;
     }
-}
-
-fn logAes67Summary(session: *aes67_module.Session) void {
-    const diag = session.diagnostics() catch return;
-    if (diag.counters) |counters| {
-        std.log.info("AES67 summary packets={d} silent={d} dropped={d} late={d} errors={d} bytes={d} locked={d}", .{
-            counters.packets, counters.silent, counters.dropped, counters.late, counters.errors, counters.bytes, counters.locked,
-        });
-    }
-    if (session.ringStats()) |ring| {
-        std.log.info("AES67 ring resyncs={d} queued={d} capacity={d}", .{ ring.resyncs, ring.queued_frames, ring.capacity_frames });
-    }
-    const timing = session.timing();
-    if (timing.blocks > 0) {
-        std.log.info("AES67 blocks={d} late={d} min_gap_us={d} max_gap_us={d}", .{
-            timing.blocks, timing.late_blocks, timing.min_gap_ns / 1_000, timing.max_gap_ns / 1_000,
-        });
-    }
-    if (diag.ptp) |p| {
-        std.log.info("AES67 ptp role={d} source={d} domain={d} traceable={d} transitions={d} reason={s}", .{
-            p.role, p.source, p.domain, p.time_traceable, p.transitions, std.mem.sliceTo(&p.reason, 0),
-        });
-    }
-}
-
-/// Two extra diagnostic lines next to the AES67 summary, printed only when
-/// NSP_AES67_PTP_DIAGNOSTICS=1 (no new env var). Both numbers are 60 s /
-/// 100 x 600 ms sub-window percentiles: a sub-window maximum bounds every
-/// sample inside it, so the reported value can overstate but never understate;
-/// estimator=max means the window was not filled and the percentiles are the
-/// exact lifetime maximum instead.
-fn logLatencyDiagnostics(render: RenderLatency, pcm: @import("pcm_capture.zig").LatencyStats) void {
-    std.debug.print("nsp latency render p95_us={d} p99_us={d} max_us={d} samples={d} estimator={s}\n", .{
-        render.p95_us, render.p99_us, render.max_us, render.samples, @tagName(render.estimator),
-    });
-    std.debug.print("nsp latency pcm p95_us={d} p99_us={d} max_us={d} samples={d} estimator={s}\n", .{
-        pcm.p95_us, pcm.p99_us, pcm.max_us, pcm.samples, @tagName(pcm.estimator),
-    });
-}
-
-const RenderLatency = struct {
-    p95_us: u64 = 0,
-    p99_us: u64 = 0,
-    max_us: u64 = 0,
-    samples: u64 = 0,
-    estimator: @import("pcm_capture.zig").Estimator = .max,
-};
-
-/// Read the appended renderWake keys. Absent keys (an older croksor DLL) leave
-/// the line at samples=0 / estimator=max instead of failing the stats parse.
-fn renderLatency(value: u.Value) RenderLatency {
-    const wake = u.field(value, "renderWake");
-    if (wake != .object) return .{};
-    var result = RenderLatency{};
-    result.p95_us = u.number(u.field(wake, "deadlineOverrunP95Us")) catch 0;
-    result.p99_us = u.number(u.field(wake, "deadlineOverrunP99Us")) catch 0;
-    result.max_us = u.number(u.field(wake, "deadlineOverrunUsMax")) catch 0;
-    result.samples = u.number(u.field(wake, "deadlineOverrunSamples")) catch 0;
-    const estimator = u.string(u.field(wake, "deadlineOverrunEstimator")) catch "max";
-    if (result.samples > 0 and std.mem.eql(u8, estimator, "p95_subwindow")) result.estimator = .p95_subwindow;
-    return result;
 }
 
 fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8) !void {

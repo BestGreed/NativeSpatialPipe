@@ -362,6 +362,31 @@ impl FollowerState {
         }
     }
 
+    // A candidate must pass the same checks as an accepted Announce before
+    // its votes can replace the active master. Check the GM pin separately.
+    fn announce_cadence(&self, msg: &Message, event: bool) -> Result<i128, &'static str> {
+        if msg.domain != self.domain || msg.source == self.port {
+            return Err("wrong_domain_or_self");
+        }
+        let Body::Announce(announce) = msg.body else {
+            return Err("invalid_announce");
+        };
+        if event || announce.validate().is_err() || announce.clock_class == 255 {
+            return Err("invalid_announce");
+        }
+        if msg.flags & codec::PTP_TIMESCALE == 0 {
+            // ptpTimescale=0 (ARB) anchors the media clock to an arbitrary
+            // epoch. AES67 SDP cannot express that: ts-refclk plus
+            // mediaclk:direct=0 assert the shared PTP/TAI epoch, so
+            // accepting an ARB master would make the sender announce a
+            // clock reference it does not have. Reject it instead.
+            return Err("arb_timescale_unsupported");
+        }
+        announce_interval(msg.log_interval)
+            .map(|ns| ns.clamp(MIN_ANNOUNCE_INTERVAL_NS, MAX_ANNOUNCE_INTERVAL_NS))
+            .ok_or("invalid_announce_interval")
+    }
+
     fn accept(
         &mut self,
         msg: Message,
@@ -373,26 +398,10 @@ impl FollowerState {
             return Err("wrong_domain_or_self");
         }
         if let Body::Announce(announce) = msg.body {
-            // Malformed bodies are still rejected.
-            if event || announce.validate().is_err() || announce.clock_class == 255 {
-                return Err("invalid_announce");
-            }
-            if msg.flags & codec::PTP_TIMESCALE == 0 {
-                // ptpTimescale=0 (ARB) anchors the media clock to an arbitrary
-                // epoch. AES67 SDP cannot express that: ts-refclk plus
-                // mediaclk:direct=0 assert the shared PTP/TAI epoch, so
-                // accepting an ARB master would make the sender announce a
-                // clock reference it does not have. Reject it instead.
-                return Err("arb_timescale_unsupported");
-            }
+            let cadence = self.announce_cadence(&msg, event)?;
             if self.pin.is_some_and(|pin| pin != announce.grandmaster) {
                 return Err("wrong_grandmaster");
             }
-            // Unusual but reachable cadences are clamped, not rejected: the
-            // master would otherwise get a timeout measured in days.
-            let cadence = announce_interval(msg.log_interval)
-                .ok_or("invalid_announce_interval")?
-                .clamp(MIN_ANNOUNCE_INTERVAL_NS, MAX_ANNOUNCE_INTERVAL_NS);
             let master = Master {
                 gm: announce.grandmaster,
                 port: msg.source,
@@ -807,10 +816,7 @@ impl PtpRuntime {
                         match codec::decode(&buf[..size]) {
                             Ok(message) => {
                                 if let Body::Announce(ref body) = message.body {
-                                    if message.domain == self.config.domain
-                                        && body.validate().is_ok()
-                                        && body.clock_class != 255
-                                    {
+                                    if self.follower.announce_cadence(&message, event).is_ok() {
                                         self.consider_master(body.grandmaster);
                                     }
                                 }

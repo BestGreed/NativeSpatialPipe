@@ -42,7 +42,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0)
    }
    if(path==='outputLayout'){
      next=migrateLayout(next,working.outputLayout,next.outputLayout);
-     if(Array.isArray(next.aes67?.flows)&&next.aes67.flows.length){
+     if(next.outputBackend==='aes67'&&Array.isArray(next.aes67?.flows)&&next.aes67.flows.length){
       const count=layoutFor(next.outputLayout).channels.length;
       // A layout change re-plans the flow split by channel count; explicit
       // per-flow overrides survive.
@@ -94,7 +94,7 @@ function render(){
   packNote.textContent='打包规则：每流最多 '+maxFlowChannels+' 声道；当前布局 '+layoutChannels+' 声道拆成 '+flowNeeded+' 条流。';
   body.parentElement.append(packNote);
   const fixedNote=document.createElement('p');fixedNote.className='aes67-fixed-note';
-  fixedNote.textContent='固定参数：48 kHz · L24 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。';
+  fixedNote.textContent=working.aes67.codec==='L16'?'固定参数：48 kHz · L16 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。':'固定参数：48 kHz · L24 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。';
   body.parentElement.append(fixedNote);
 
   // Advanced settings are collapsed by default: everything that a deployment
@@ -250,7 +250,7 @@ async function load(next=id){
  }catch(error){message(error.message,true);}finally{loading=false;$('save').disabled=!loaded;}
 }
 $('configForm').addEventListener('submit',async event=>{event.preventDefault();$('save').disabled=true;try{if(rawDirty)throw Error('请先将修改的 JSON 应用到表单，再保存。');const config=collect();
-  if(id==='playback')materializeAes67Destinations(config.aes67);
+  if(id==='playback'&&config.outputBackend==='aes67')materializeAes67Destinations(config.aes67);
   const problems=id==='playback'?validateAes67(config):[];
   if(problems.length){const first=problems[0];const input=Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===first.path);if(input){for(let item=input.parentElement;item;item=item.parentElement){if(item.tag==='details'||item.tagName==='DETAILS'){item.open=true;break;}}input.setAttribute('aria-invalid','true');input.focus?.();input.scrollIntoView?.({block:'center'});}throw Error('配置校验未通过：\n'+problemText(problems));}
   const saved=await api('config/'+id,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});loaded=saved;working=prepare(saved.config,id);render();dirty=false;$('dirtyState').textContent='已保存，未自动应用';$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('revisionInfo').textContent=translate('文件修订：')+' '+saved.revision+' · '+translate(' · 当前会话是否已加载：未知');$('rawConfig').value=JSON.stringify(saved.config,null,2);message('校验通过，已保存。'+(id==='playback'?'输出方式（含 AES67）或 AoIP 参数修改后重启 FSA；其他配置下次会话读取。':'重启后端服务后加载。'));}catch(error){message(error.message==='RevisionConflict'?'文件已被其他入口修改，请重新读取后再编辑。':error.message,true);}finally{$('save').disabled=false;}});

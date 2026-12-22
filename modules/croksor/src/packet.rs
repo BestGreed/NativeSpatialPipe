@@ -1848,14 +1848,12 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(p: *mut c_void, output: *mut
     let tap_truncated_blocks = stats.object_tap_truncated_blocks.load(Ordering::Relaxed);
     let wake = pipeline.render_wake.as_ref().unwrap().stats();
     let wake_report = format!(
-        "{{\"timerMode\":\"{}\",\"highResolutionCreateError\":{},\"standardCreateError\":{},\"timedWaits\":{},\"eventWakes\":{},\"timerWakes\":{},\"fallbackWaits\":{},\"fallbackTimeouts\":{},\"timerArmFailures\":{},\"waitFailures\":{},\"notifyFailures\":{},\"lastTimerArmError\":{},\"lastWaitError\":{},\"lastWaitResult\":{},\"lastNotifyError\":{},\"deadlineWakes\":{},\"deadlineOverrunNsTotal\":{},\"deadlineOverrunNsMax\":{},\"deadlineOverrunP95Us\":{},\"deadlineOverrunP99Us\":{},\"deadlineOverrunUsMax\":{},\"deadlineOverrunSamples\":{},\"deadlineOverrunEstimator\":\"{}\"}}",
+        "{{\"timerMode\":\"{}\",\"highResolutionCreateError\":{},\"standardCreateError\":{},\"timedWaits\":{},\"eventWakes\":{},\"timerWakes\":{},\"fallbackWaits\":{},\"fallbackTimeouts\":{},\"timerArmFailures\":{},\"waitFailures\":{},\"notifyFailures\":{},\"lastTimerArmError\":{},\"lastWaitError\":{},\"lastWaitResult\":{},\"lastNotifyError\":{},\"deadlineWakes\":{},\"deadlineOverrunNsTotal\":{},\"deadlineOverrunNsMax\":{}}}",
         wake.timer_mode, wake.high_resolution_create_error, wake.standard_create_error,
         wake.timed_waits, wake.event_wakes, wake.timer_wakes, wake.fallback_waits,
         wake.fallback_timeouts, wake.timer_arm_failures, wake.wait_failures, wake.notify_failures,
         wake.last_timer_arm_error, wake.last_wait_error, wake.last_wait_result, wake.last_notify_error,
         wake.deadline_wakes, wake.deadline_overrun_ns_total, wake.deadline_overrun_ns_max,
-        wake.deadline_overrun_p95_us, wake.deadline_overrun_p99_us, wake.deadline_overrun_us_max,
-        wake.deadline_overrun_samples, wake.deadline_overrun_estimator,
     );
     let (expansion_drops, prepared_space, prepared_pcm, object_budget_drops) = pipeline.expansion.as_ref().map_or((0, 8, 8, 0), |expansion| {
         let ready = expansion.ready.load(Ordering::Acquire);

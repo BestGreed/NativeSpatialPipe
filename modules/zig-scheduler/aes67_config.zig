@@ -122,7 +122,8 @@ pub const Flow = struct {
 
 pub const Ptp = struct {
     domain: u16 = default_ptp_domain,
-    lockTimeoutMs: u32 = 5000,
+    // Allow three Announce messages at 2 s intervals plus clock fitting.
+    lockTimeoutMs: u32 = 10_000,
 
     pub fn validate(self: Ptp) !void {
         if (self.domain > 127) return error.InvalidAes67PtpDomain;

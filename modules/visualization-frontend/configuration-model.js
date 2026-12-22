@@ -30,15 +30,14 @@ export function aes67SamplesPerPacket(rate,ptimeUs){
  return base;
 }
 // The editor does not expose the codec; the scheduler defaults to L24.
-export function aes67CodecBytes(rate){return 3;}
+export function aes67CodecBytes(rate,codec){return codec==='L16'?2:3;}
 // AES67 media profile: at most 8 channels per flow, lowered by the 1440-byte
 // RTP payload budget (4 ms L24 fits only two channels). Mirrors
 // aes67_config.zig maxChannelsPerFlow.
 export function aes67MaxChannelsPerFlow(aes){
- // The AES67 media profile is always the 48 kHz L24 one.
  const samples=aes67SamplesPerPacket(48000,aes?.ptimeUs??1000);
  if(!samples)return aes67MaxFlowChannels;
- return Math.max(1,Math.min(aes67MaxFlowChannels,Math.floor(1440/(samples*aes67CodecBytes(48000)))));
+ return Math.max(1,Math.min(aes67MaxFlowChannels,Math.floor(1440/(samples*aes67CodecBytes(48000,aes?.codec)))));
 }
 // Optional wire-order permutation example: the 9.1.6 renderer order mapped onto
 // the 16ch container order. Transmitted channel k carries source channel
@@ -52,7 +51,7 @@ export function getPath(object,path){return path.split('.').reduce((value,key)=>
 export function setPath(object,path,value){const keys=path.split('.');let target=object;for(const key of keys.slice(0,-1)){target[key]??={};target=target[key];}target[keys.at(-1)]=value;}
 export const supportsActiveSource=backend=>backend==='aoip';
 function normalizeSourcePolicy(value){
- value.sourcePolicy??=value.outputBackend==='aoip'?'active':'fixed';
+ value.sourcePolicy??='fixed';
  if(value.sourcePolicy==='active'&&!supportsActiveSource(value.outputBackend))value.sourcePolicy='fixed';
 }
 export function updateSourceSelection(value,previousBackend){
@@ -77,12 +76,12 @@ export function prepare(config,id){
  const value=structuredClone(config);
  if(id==='playback'){
   value.outputBackend??='asio';normalizeSourcePolicy(value);value.aoip??={interfaceIp:'',masterIp:'',mac:'',name:'NSP Native AoIP',prebufferFrames:960,txLatencyUs:4000,framesPerPacket:32};value.aoip.name??='NSP Native AoIP';value.aoip.prebufferFrames??=960;value.aoip.txLatencyUs??=4000;value.aoip.framesPerPacket??=32;
-  // The scheduler validates the AES67 block even while another backend is
-  // selected, so normalise it in place instead of dropping or recreating it.
-  if(value.aes67&&typeof value.aes67==='object'){value.aes67={...aes67Defaults,...value.aes67};}
-  else if(value.outputBackend==='aes67')value.aes67={...aes67Defaults,flows:proposeAes67Flows(layoutFor(value.outputLayout).channels.length)};
-  if(value.aes67?.ptp==null&&value.aes67)value.aes67.ptp={domain:value.aes67.ptpDomain,lockTimeoutMs:5000};
-  else if(value.aes67?.ptp&&typeof value.aes67.ptp==='object'&&!Array.isArray(value.aes67.ptp))value.aes67.ptp={domain:0,lockTimeoutMs:5000,...value.aes67.ptp};
+  if(value.outputBackend==='aes67'){
+   value.aes67={...aes67Defaults,...value.aes67};
+   value.aes67.ptp??={};
+   if(typeof value.aes67.ptp==='object'&&!Array.isArray(value.aes67.ptp))
+    value.aes67.ptp={domain:value.aes67.ptpDomain,lockTimeoutMs:10000,...value.aes67.ptp};
+  }
   value.recording??={};value.recording.pcm??=false;value.recording.telemetrySnapshots??=false;value.recording.rawStreamStats??=false;
   if(value.notebookFilterFile&&!value.lsac){
    value.lsac={enabled:true,filterFile:value.notebookFilterFile,virtualBass:value.notebookVirtualBass,loudness:value.outputProcessing?.loudness};
@@ -95,32 +94,15 @@ export function prepare(config,id){
    const bass=value.lsac.virtualBass;bass.enabled??=false;bass.amount??=0.18;bass.highpassHz??=130;
   }
   value.outputLayout??='7.1.4';const count=deviceChannels(value).length;
-  // AES67 flow coverage follows the render layout, not the device's channel
-  // limit: validateAes67 compares flows against layoutFor().channels (a WASAPI
-  // backend can report 2 device channels while the layout is 7.1.4).
-  const layoutCount=layoutFor(value.outputLayout).channels.length;
-  if(value.aes67&&typeof value.aes67==='object'){
-   // A hand-written groupBase plan is legal for the scheduler; materialize it
-   // into flow rows so the editor can display and keep it (P2-27).
-   if(!Array.isArray(value.aes67.flows)&&String(value.aes67.groupBase??'').trim()){
-    const base=String(value.aes67.groupBase).trim();
-    if(parseIpv4(base)){value.aes67.flows=proposeAes67Flows(layoutCount,{destIp:base,port:Number(value.aes67.basePort??5004)});materializeAes67Destinations(value.aes67);}
+  // Keep inactive transport settings intact across unrelated layout changes.
+  if(value.outputBackend==='aes67'){
+   const aes=value.aes67;
+   if(!Array.isArray(aes.flows)||!aes.flows.length){
+    const base=String(aes.groupBase??'').trim();
+    const first=parseIpv4(base)?{destIp:base,port:Number(aes.basePort??5004)}:{};
+    aes.flows=proposeAes67Flows(layoutFor(value.outputLayout).channels.length,first,aes67MaxChannelsPerFlow(aes));
+    if(first.destIp)materializeAes67Destinations(aes);
    }
-   // Selecting AES67 with a preserved (flow-less) block re-creates the editor
-   // rows from the current layout; the start destination is still required.
-   if(value.outputBackend==='aes67'&&!Array.isArray(value.aes67.flows))value.aes67.flows=proposeAes67Flows(layoutCount);
-   // The scheduler validates the AES67 block even for another backend, so a
-   // layout/backend switch must re-plan stale flow widths instead of leaving a
-   // block the hidden AES67 panel can no longer fix (P2-25).
-   if(value.outputBackend!=='aes67'&&Array.isArray(value.aes67.flows)&&value.aes67.flows.length){
-    const sum=value.aes67.flows.reduce((total,flow)=>total+Number(flow?.channels??0),0);
-    if(sum!==layoutCount)replanAes67ForLayout(value.aes67,layoutCount);
-   }
-  }
-  // AES67 protocol-fixed parameters are not configurable: the editor never
-  // writes a base/per-flow SSRC, multicast TTL, timestamping mode or block
-  // sample-rate mirror, and legacy values are dropped instead of round-tripped.
-  if(value.aes67&&typeof value.aes67==='object'){
    delete value.aes67.ssrc;delete value.aes67.ttl;delete value.aes67.sampleRate;
    if(Array.isArray(value.aes67.flows))for(const flow of value.aes67.flows){if(!flow||typeof flow!=='object')continue;delete flow.ssrc;delete flow.ttl;}
    if(value.aes67.ptp&&typeof value.aes67.ptp==='object'&&!Array.isArray(value.aes67.ptp))delete value.aes67.ptp.timestamping;
@@ -248,9 +230,10 @@ export function aes67HasUserData(aes){
  if(String(aes.sapAddress??'').trim())return true;
  if(aes.sapIntervalMs!=null&&Number(aes.sapIntervalMs)!==30000)return true;
  if(aes.basePort!=null&&Number(aes.basePort)!==5004)return true;
+ if(aes.channelMap?.length||aes.codec||aes.ptpDomain||aes.pacing==='standard'||aes.sourceFilter===false)return true;
  if(aes.ptimeUs!=null&&Number(aes.ptimeUs)!==1000)return true;
  if(aes.payloadType!=null&&Number(aes.payloadType)!==96)return true;
- const ptpDefaults={domain:0,lockTimeoutMs:5000};
+ const ptpDefaults={domain:0,lockTimeoutMs:10000};
  if(aes.ptp&&typeof aes.ptp==='object')for(const [key,value]of Object.entries(ptpDefaults)){const current=aes.ptp[key];if(current!==undefined&&current!==null&&current!==value)return true;}
  if(Array.isArray(aes.flows))for(const flow of aes.flows){
   if(!flow||typeof flow!=='object')continue;
@@ -341,14 +324,10 @@ export function aes67BlockProblems(aes,channels){
  return problems;
 }
 export function validateAes67(value){
- let problems=[];
- const channels=value?.outputBackend?layoutFor(value.outputLayout).channels.length:undefined;
- if(value?.aes67!=null)problems=problems.concat(aes67BlockProblems(value.aes67,channels));
- else if(value?.outputBackend==='aes67')problems.push({path:'aes67.flows.0.destIp',message:'AES67 至少需要填写流 1 的目标地址'});
- if(value?.outputBackend==='aes67'){
-  if(value.sampleRate!==48000)problems.push({path:'sampleRate',message:'AES67 固定 48000 Hz'});
-  if(!['fixed','unified'].includes(value.sourcePolicy))problems.push({path:'sourcePolicy',message:'AES67 选流方式必须是固定源流或统一输入'});
- }
+ if(value?.outputBackend!=='aes67')return [];
+ const problems=aes67BlockProblems(value.aes67??{},layoutFor(value.outputLayout).channels.length);
+ if(value.sampleRate!==48000)problems.push({path:'sampleRate',message:'AES67 固定 48000 Hz'});
+ if(!['fixed','unified'].includes(value.sourcePolicy))problems.push({path:'sourcePolicy',message:'AES67 选流方式必须是固定源流或统一输入'});
  return problems;
 }
 export function problemText(problems,limit=4){
