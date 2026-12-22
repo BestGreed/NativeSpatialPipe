@@ -110,7 +110,7 @@ test "multicast requires an egress interface and unique groups" {
     file.groupBase = "239.1.0.1";
 }
 
-test "unicast needs no source interface and derives base + k ports" {
+test "unicast needs no source interface and derives base + 2k ports" {
     const file = cfg.File{ .groupBase = "192.0.2.20" };
     const prepared = try cfg.prepare(file, 16);
     try std.testing.expectEqual(@as(u8, 2), prepared.flow_count);
@@ -222,4 +222,71 @@ test "removed AES67 knobs are rejected instead of accepted" {
         const text = try std.fmt.allocPrint(arena.allocator(), "{s}{s}}}", .{ base, fragment });
         try std.testing.expectError(error.UnknownField, playback.parse(arena.allocator(), text));
     }
+}
+
+test "automatic multicast rows inherit the session, explicit rows keep their overrides" {
+    var rows = [_]cfg.Flow{
+        .{ .destIp = "239.1.0.255", .port = 6000, .channels = 4, .srcInterfaceIp = "192.0.2.11" },
+        .{ .port = 0, .channels = 4, .channelOffset = 4 },
+        .{ .destIp = "", .channels = 4, .channelOffset = 8 },
+        .{ .destIp = "239.8.0.1", .port = 6012, .channels = 4, .channelOffset = 12 },
+    };
+    var file = cfg.File{ .flows = &rows, .srcInterfaceIp = "192.0.2.20" };
+    const plan = try cfg.prepare(file, 16);
+    try std.testing.expectEqual([4]u8{ 239, 1, 1, 0 }, plan.flows[1].dest_ip);
+    try std.testing.expectEqual([4]u8{ 239, 1, 1, 1 }, plan.flows[2].dest_ip);
+    try std.testing.expectEqual(@as(u16, 5004), plan.flows[1].port);
+    try std.testing.expectEqual(@as(u16, 5004), plan.flows[2].port);
+    try std.testing.expectEqual(@as(u16, 6012), plan.flows[3].port);
+    file.srcInterfaceIp = "192.0.2.30";
+    const changed = try cfg.prepare(file, 16);
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 11 }, changed.flows[0].source_ip.?);
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 30 }, changed.flows[1].source_ip.?);
+    rows[0].destIp = "239.255.255.255";
+    try std.testing.expectError(error.InvalidAes67Destination, cfg.prepare(file, 16));
+    rows[0].destIp = "";
+    try std.testing.expectError(error.Aes67RequiresFlowDestination, cfg.prepare(file, 16));
+}
+
+test "scheduler handoff keeps missing unicast port distinct from zero and explicit destinations" {
+    const a = std.testing.allocator;
+    const text =
+        \\{"bridgeDll":"C:/b","outputBackend":"aes67","aes67":{"basePort":5010,"flows":[
+        \\ {"destIp":"192.0.2.10","port":6000,"channels":3},
+        \\ {"channelOffset":3,"channels":3},
+        \\ {"destIp":"","port":0,"channelOffset":6,"channels":3},
+        \\ {"destIp":"192.0.2.11","channelOffset":9,"channels":3}]}}
+    ;
+    var parsed = try playback.parse(a, text);
+    defer parsed.deinit();
+    const snapshot = try std.json.stringifyAlloc(a, parsed.value, .{});
+    defer a.free(snapshot);
+    var restored = try playback.parse(a, snapshot);
+    defer restored.deinit();
+    const file = restored.value.aes67.?;
+    try std.testing.expect(file.flows.?[1].port == null);
+    try std.testing.expect(file.flows.?[2].port.? == 0);
+    const plan = try cfg.prepare(file, 12);
+    try std.testing.expectEqual(@as(u16, 6002), plan.flows[1].port);
+    try std.testing.expectEqual(@as(u16, 5010), plan.flows[2].port);
+    try std.testing.expectEqual(@as(u16, 5010), plan.flows[3].port);
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 10 }, plan.flows[1].dest_ip);
+}
+
+test "invalid explicit ports never degrade to automatic selection" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"bridgeDll":"C:/b","outputBackend":"aes67","aes67":{"flows":[{"destIp":"192.0.2.10","port":
+    ;
+    const suffix = "},{\"channels\":4,\"channelOffset\":8}]}}";
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, prefix ++ "\"6000\"" ++ suffix));
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, prefix ++ "null" ++ suffix));
+    var integral = try playback.parse(a, prefix ++ "6e3" ++ suffix);
+    defer integral.deinit();
+    try std.testing.expectEqual(@as(u16, 6000), integral.value.aes67.?.flows.?[0].port.?);
+    try std.testing.expectError(error.InvalidNumber, playback.parse(a, prefix ++ "6000.00000000000001" ++ suffix));
+    try std.testing.expectError(error.InvalidNumber, playback.parse(a, prefix ++ "6000.5" ++ suffix));
+    try std.testing.expectError(error.Overflow, playback.parse(a, prefix ++ "65536" ++ suffix));
+    try std.testing.expectError(error.InvalidAes67Port, playback.parse(a, prefix ++ "65534" ++ suffix));
+    try std.testing.expectError(error.InvalidAes67Port, playback.parse(a, prefix ++ "6001" ++ suffix));
 }

@@ -1,9 +1,10 @@
 //! HTTP configuration/status only. Never invokes backend ensure or controls.
 const std = @import("std");
+const Document = @import("config_document.zig");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
 const playback = @import("desktop_playback.zig");
-const cfg = @import("aes67_config.zig");
+const config_file = @import("config_file.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
@@ -53,17 +54,7 @@ fn migratePlayback(ctx:Context) !void {
     const bytes=u.read(legacy) catch |err| switch(err){error.FileNotFound=>return,else=>return err};defer a.free(bytes);
     // Preserve even malformed JSON for repair through the existing API. Never
     // delete the source or replace an existing user configuration.
-    try std.fs.cwd().makePath(ctx.home);
-    var nonce:[8]u8=undefined;std.crypto.random.bytes(&nonce);
-    const temp=try u.fmt("{s}.migrate-{s}",.{target,std.fmt.fmtSliceHexLower(&nonce)});defer a.free(temp);
-    defer u.remove(temp);
-    try u.write(temp,bytes);
-    const from=try u.wide(temp);defer a.free(from);
-    const to=try u.wide(target);defer a.free(to);
-    if(c.MoveFileExW(from.ptr,to.ptr,c.MOVEFILE_WRITE_THROUGH)==0){
-        const code=c.GetLastError();
-        if(code!=c.ERROR_FILE_EXISTS and code!=c.ERROR_ALREADY_EXISTS)return error.PlaybackMigrationFailed;
-    }
+    try config_file.publishIfMissing(target, bytes);
 }
 fn configPath(ctx: Context, id: []const u8) ![]u8 {
     if (std.mem.eql(u8, id, "playback")) return iniPlayback(ctx);
@@ -75,9 +66,7 @@ fn validate(id: []const u8, bytes: []const u8) !void {
         var parsed = try playback.parse(a, bytes);
         parsed.deinit();
     } else if (std.mem.eql(u8, id, "backend")) {
-        var parsed = try std.json.parseFromSlice(backend.Config, a, bytes, .{ .allocate = .alloc_always });
-        defer parsed.deinit();
-        if (parsed.value.version != 1 or !backend.validFormat(parsed.value.spatialFormat)) return error.InvalidConfig;
+        _ = try backend.parseConfig(bytes);
     } else return error.UnknownConfiguration;
 }
 fn defaultPlayback(ctx: Context) ![]u8 {
@@ -87,7 +76,9 @@ fn defaultPlayback(ctx: Context) ![]u8 {
     defer a.free(asio);
     const lira = try u.join(&.{ctx.root, "build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll"});
     defer a.free(lira);
-    return u.json(playback.Config{ .bridgeDll = bridge, .asioDll = asio, .rendererDll = lira, .driver = "" });
+    // Avoid adding absent optional backends to a newly created file.
+    const defaults = playback.Config{ .bridgeDll = bridge, .asioDll = asio, .rendererDll = lira, .driver = "" };
+    return std.json.stringifyAlloc(a, defaults, .{ .emit_null_optional_fields = false });
 }
 fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []const u8) !?[]const u8 {
     const path = try std.fs.path.join(allocator, &.{root, relative});
@@ -133,127 +124,30 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     defer arena.deinit();
     const suggestions = if (std.mem.eql(u8, id, "playback")) try formDefaults(ctx, arena.allocator()) else null;
     // Preserve malformed files for repair rather than replacing them with defaults.
-    var parsed = u.parse(bytes) catch {
-        return send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = @as(?u.Value, null), .raw = bytes, .validationError = "InvalidJson", .formDefaults = suggestions, .apply = "saved-only" });
+    var parsed = Document.parse(a, bytes) catch |err| {
+        return send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = @as(?u.Value, null), .raw = bytes, .validationError = if (err == error.DuplicateField) "DuplicateField" else "InvalidJson", .formDefaults = suggestions, .apply = "saved-only" });
     };
     defer parsed.deinit();
     var validation_error: ?[]const u8 = null;
     validate(id, bytes) catch |err| { validation_error = @errorName(err); };
-    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .formDefaults = suggestions,
+    // The browser needs original number tokens before it can safely edit a
+    // file. JSON.parse alone may round an inactive draft on an unrelated save.
+    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value.root, .raw = saved, .validationError = validation_error, .formDefaults = suggestions,
         .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
-/// Fills missing per-flow AES67 destination fields with the documented
-/// deterministic rule (modules/aes67/INTERFACE.md). Flow 0's explicit destIp is the
-/// allocation base - the one address the user typed: flow k derives
-/// base + k for multicast (allocateFlowGroup, one group per stream) or reuses
-/// the same host for unicast. Missing ports default to the AES67 5004 for
-/// multicast (Plan A) and to a unique even-port continuation for unicast
-/// (flow-0 port + 2k, matching the RTP/RTCP pair convention). The egress
-/// interface inherits the session srcInterfaceIp. The materialized values are
-/// written into the saved
-/// document, so every per-flow address is explicit and visible in the config
-/// file and in the UI readback. The sender itself never derives a
-/// destination: prepare() still rejects any flow without an explicit destIp,
-/// so hand-edited files cannot rely on this rule.
-fn materializeAes67Flows(config: *u.Value, arena: std.mem.Allocator) !void {
-    if (config.* != .object) return;
-    const output_backend = (try fieldString(&config.object, "outputBackend")) orelse return;
-    if (!std.mem.eql(u8, output_backend, "aes67")) return;
-    const aes67_entry = config.object.getPtr("aes67") orelse return;
-    if (aes67_entry.* != .object) return;
-    const flows_entry = aes67_entry.object.getPtr("flows") orelse return;
-    if (flows_entry.* != .array) return;
-    if (flows_entry.array.items.len == 0 or flows_entry.array.items.len > cfg.max_flows) return error.InvalidAes67FlowCount;
-    if (flows_entry.array.items[0] != .object) return error.InvalidAes67Flows;
-    const base_text = (try fieldString(&flows_entry.array.items[0].object, "destIp")) orelse return error.Aes67RequiresFlowDestination;
-    if (base_text.len == 0) return error.Aes67RequiresFlowDestination;
-    const base = cfg.parseIpv4Address(base_text) orelse return error.InvalidAes67Destination;
-    const base_multicast = cfg.isMulticastIpv4(base);
-    // Flow 0's explicit port anchors the unicast continuation; otherwise the
-    // session basePort applies (5004 when absent), never a hard-coded 5004.
-    const session_port = (try fieldNumber(&aes67_entry.object, "basePort")) orelse cfg.default_port;
-    if (session_port == 0 or session_port > 65535) return error.InvalidAes67Port;
-    const base_port = (try fieldNumber(&flows_entry.array.items[0].object, "port")) orelse session_port;
-    if (base_port == 0 or base_port > 65535) return error.InvalidAes67Port;
-    const session_source = (try fieldString(&aes67_entry.object, "srcInterfaceIp")) orelse "";
-    for (flows_entry.array.items, 0..) |*flow, index| {
-        if (flow.* != .object) return error.InvalidAes67Flows;
-        const map = &flow.object;
-        var dest_text: ?[]const u8 = try fieldString(map, "destIp");
-        if (dest_text != null and dest_text.?.len == 0) dest_text = null;
-        if (dest_text == null) {
-            const address = if (base_multicast)
-                (cfg.allocateFlowGroup(base, @intCast(index)) orelse return error.Aes67FlowGroupExhausted)
-            else
-                base;
-            const rendered = cfg.formatIpv4(address);
-            dest_text = try arena.dupe(u8, std.mem.sliceTo(&rendered, 0));
-            try map.put("destIp", .{ .string = dest_text.? });
-        }
-        const flow_dest = cfg.parseIpv4Address(dest_text.?) orelse return error.InvalidAes67Destination;
-        const multicast = cfg.isMulticastIpv4(flow_dest);
-        if (try fieldNumber(map, "port")) |port| {
-            if (port > 65535) return error.InvalidAes67Port;
-            // 0 selects the session base port (schema contract); materialize it
-            // so the saved file is self-describing, matching destIp handling.
-            if (port == 0) try map.put("port", .{ .integer = @intCast(base_port) });
-        } else {
-            // Multicast shares the AES67 default port (Plan A); unicast needs a
-            // unique port per flow on the same host (continuation of flow 0).
-            const port_value: u64 = if (multicast) session_port else base_port + 2 * index;
-            if (port_value == 0 or port_value > 65535) return error.InvalidAes67Port;
-            try map.put("port", .{ .integer = @intCast(port_value) });
-        }
-        const has_source = if (try fieldString(map, "srcInterfaceIp")) |text| text.len != 0 else false;
-        if (!has_source and session_source.len != 0) {
-            try map.put("srcInterfaceIp", .{ .string = session_source });
-        }
-    }
-}
-
-/// Reads an optional JSON object field: null for missing or JSON null, the
-/// text for strings, an error for any other type (explicit wrong input fails
-/// closed instead of being silently re-derived).
-fn fieldString(map: *std.json.ObjectMap, key: []const u8) !?[]const u8 {
-    const value = map.get(key) orelse return null;
-    return switch (value) {
-        .string => |text| text,
-        .null => null,
-        else => error.InvalidAes67Flows,
-    };
-}
-
-/// Number counterpart of fieldString for integer JSON fields.
-fn fieldNumber(map: *std.json.ObjectMap, key: []const u8) !?u64 {
-    const value = map.get(key) orelse return null;
-    return switch (value) {
-        .integer => |number| if (number < 0) error.InvalidAes67Flows else @as(u64, @intCast(number)),
-        .null => null,
-        else => error.InvalidAes67Flows,
-    };
-}
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
-    const Request = struct { revision: []const u8, config: u.Value };
+    const Request = struct { revision: []const u8, config: Document };
     var parsed = try std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
-    // Per-flow destinations are materialized before validation so the saved
-    // file always carries explicit, visible flow destinations; validation and
-    // the sender still see a fully explicit document.
-    if (std.mem.eql(u8, id, "playback")) try materializeAes67Flows(&parsed.value.config, parsed.arena.allocator());
-    const encoded = try u.json(parsed.value.config);
+    // Validate the runtime projection, but persist the user's document. Inactive
+    // drafts and inherited values must survive an unrelated Web save.
+    const encoded = try u.json(parsed.value.config.root);
     defer a.free(encoded);
     try validate(id, encoded);
     const path = try configPath(ctx, id);
     defer a.free(path);
-    // Serialize Web saves and require external editors to respect revisions.
-    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
-    const lockpath = try u.fmt("{s}.web.lock", .{path});
-    defer a.free(lockpath);
-    const lockw = try u.wide(lockpath);
-    defer a.free(lockw);
-    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-    defer _ = c.CloseHandle(lock);
+    const lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
     const prior = u.read(path) catch |err| switch (err) { error.FileNotFound => null, else => return err };
     defer if (prior) |value| a.free(value);
     if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });

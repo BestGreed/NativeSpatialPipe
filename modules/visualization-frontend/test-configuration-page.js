@@ -30,8 +30,7 @@ globalThis.fetch=async(url,options={})=>{
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
  else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:null};
  else if(url.endsWith('/config/playback')){if(options.method==='PUT'){const request=JSON.parse(options.body);assert.equal(request.revision,'fixture-revision');
-  // The stub validates like the scheduler instead of echoing whatever the
-  // client sends, so "frontend allows what the backend rejects" is testable.
+  // Model feedback only. Native parity is covered by scheduler tests.
   const problems=validateAes67(request.config);
   if(problems.length){return {ok:false,status:400,json:async()=>({error:'配置校验未通过：\n'+problemText(problems)})};}
   saves++;playback=request.config;}body={id:'playback',exists:true,path:'D:/fixture.json',revision:'fixture-revision',config:structuredClone(playback),formDefaults};}
@@ -123,7 +122,10 @@ try{
  assert.equal(input('unifiedPrimaryPolicy').value,'legacy');
  input('unifiedPrimaryPolicy').value='objectCount';
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
- assert.equal(input('sourcePolicy').value,'unified');
+ assert.equal(input('sourcePolicy').value,'active','the saved AoIP choice is independent of ASIO');
+ input('sourcePolicy').value='unified';input('sourcePolicy').listeners.change();
+ input('unifiedSlotProfile').value='dtsxHtCompact';
+ input('unifiedPrimaryPolicy').value='objectCount';
  assert.equal(input('sourceStream'),undefined);
  input('outputLayout').value='7.1.4';input('outputLayout').listeners.change();
  input('pcmCapture.enabled').checked=true;input('pcmCapture.enabled').listeners.change();
@@ -203,9 +205,7 @@ try{
  assert.equal(saves,blocked,'invalid empty AES67 destination must not be saved');
  assert.match(element('result').textContent,/(校验未通过|validation failed)/i);
  input('aes67.flows.0.destIp').value='192.0.2.222';
- // Unicast multi-flow derives port 5006 for flow 2, so the default strict policy
- // cannot apply; the panel must expose that through the explicit policy and the
- // client-side check below.
+ // Automatic unicast continuations stay blank and display the estimated port.
  input('sourcePolicy').value='fixed';input('sourcePolicy').listeners.change();
  assert.ok(input('sourceStream'));
  assert.equal(input('unifiedSlotProfile'),undefined);
@@ -225,8 +225,8 @@ try{
  assert.equal(playback.aes67.ssrc,undefined,'no base SSRC in the saved payload');
  assert.equal(playback.sampleRate,48000);
  assert.equal(playback.aes67.flows.length,2,'a 12ch save persists the universal 8+4 packing');
- assert.equal(playback.aes67.flows[1].destIp,'192.0.2.222');
- assert.equal(playback.aes67.flows[1].port,5006);
+ assert.equal(playback.aes67.flows[1].destIp,'');
+ assert.equal(playback.aes67.flows[1].port,undefined);
  assert.equal(playback.aes67.flows[1].channels,4);
  assert.equal(playback.aes67.flows[1].ssrc,undefined,'per-flow SSRC is not persisted');
  // Destinations are always shown per flow: every layout binds the explicit
@@ -236,14 +236,15 @@ try{
  assert.ok(!flowHeaders.includes('SSRC'),'per-flow SSRC column was removed');
  assert.ok(!flowHeaders.includes('TTL'),'per-flow TTL column was removed');
   assert.match(element('fields').querySelectorAll('p').find(item=>item.className==='aes67-flow-note'&&/2 条流/.test(item.textContent)).textContent,/2 条流/,'a 12ch layout announces the universal 2-flow packing');
- // Multi-flow destinations become explicit on a >8ch layout: the panel
- // derives ceil(channels/8) rows, stores them, and allows per-flow overrides.
+ // A new layout changes row widths but retains automatic destinations.
  input('outputLayout').value='9.1.6';input('outputLayout').listeners.change();
  assert.ok(input('aes67.flows.0.destIp'));assert.ok(input('aes67.flows.1.destIp'));
  assert.equal(input('aes67.flows.0.destIp').value,'192.0.2.222');
- assert.equal(input('aes67.flows.0.port').value,'5004');
- assert.equal(input('aes67.flows.1.destIp').value,'192.0.2.222');
- assert.equal(input('aes67.flows.1.port').value,'5006');
+ assert.equal(input('aes67.flows.0.port').value,'');
+ assert.equal(input('aes67.flows.1.destIp').value,'');
+ assert.equal(input('aes67.flows.1.destIp').placeholder,'192.0.2.222');
+ assert.equal(input('aes67.flows.1.port').value,'');
+ assert.equal(input('aes67.flows.1.port').placeholder,'5006');
  const readonlyCells=element('fields').querySelectorAll('span').filter(item=>item.className==='aes67-flow-readonly').map(item=>item.textContent);
  assert.equal(readonlyCells[0],'192.0.2.222','flow 1 shows its current destination in the per-flow editor');
  assert.equal(readonlyCells[1],'5004','flow 1 shows its current port');
@@ -253,7 +254,7 @@ try{
  assert.ok(element('fields').querySelectorAll('p').some(item=>item.className==='aes67-flow-note'&&/自动分配/.test(item.textContent)),'multi-flow note explains the auto allocation rule');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.aes67.flows.length,2);
- assert.equal(playback.aes67.flows[1].port,5006);
+ assert.equal(playback.aes67.flows[1].port,undefined);
  assert.equal(playback.aes67.channelMap,undefined);
  // A per-flow destination override beats the auto rule and is saved verbatim.
  input('aes67.flows.1.destIp').value='192.0.2.223';
@@ -264,14 +265,16 @@ try{
  // Multicast auto allocation increments the group and defaults blank ports to 5004.
  input('aes67.flows.0.destIp').value='239.1.0.1';input('aes67.flows.0.port').value='5004';
  input('aes67.srcInterfaceIp').value='192.0.2.63';
- element('fields').querySelectorAll('button').find(item=>item.textContent==='重新自动分配流地址').listeners.click();
+ element('fields').querySelectorAll('button').find(item=>item.textContent==='将后续流的地址和端口恢复自动').listeners.click();
  assert.equal(input('aes67.flows.0.destIp').value,'239.1.0.1');
  assert.equal(input('aes67.flows.0.port').value,'5004');
- assert.equal(input('aes67.flows.1.destIp').value,'239.1.0.2');
- assert.equal(input('aes67.flows.1.port').value,'5004');
+ assert.equal(input('aes67.flows.1.destIp').value,'');
+ assert.equal(input('aes67.flows.1.destIp').placeholder,'239.1.0.2');
+ assert.equal(input('aes67.flows.1.port').value,'');
+ assert.equal(input('aes67.flows.1.port').placeholder,'5004');
  await element('configForm').listeners.submit({preventDefault(){}});
- assert.equal(playback.aes67.flows[1].destIp,'239.1.0.2');
- assert.equal(playback.aes67.flows[1].port,5004);
+ assert.equal(playback.aes67.flows[1].destIp,'');
+ assert.equal(playback.aes67.flows[1].port,undefined);
  assert.equal(playback.aes67.destIp,undefined,'E16: saved files carry flows only');
  assert.equal(playback.aes67.port,undefined);
  assert.equal(playback.aes67.ttl,undefined,'no multicast TTL in the saved payload');
@@ -293,8 +296,10 @@ try{
  assert.equal(playback.aes67.flows[0].channels,8);
  input('outputLayout').value='5.1.4';input('outputLayout').listeners.change();
  assert.ok(input('aes67.flows.0.destIp'));assert.ok(input('aes67.flows.1.destIp'));
- assert.equal(input('aes67.flows.1.destIp').value,'239.1.0.2');
- assert.equal(input('aes67.flows.1.port').value,'5004');
+ assert.equal(input('aes67.flows.1.destIp').value,'');
+ assert.equal(input('aes67.flows.1.destIp').placeholder,'239.1.0.2');
+ assert.equal(input('aes67.flows.1.port').value,'');
+ assert.equal(input('aes67.flows.1.port').placeholder,'5004');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.aes67.flows.length,2);
  assert.equal(playback.aes67.flows[1].channels,2,'the 10ch layout splits 8+2');
@@ -334,10 +339,191 @@ assert.deepEqual(playback.aes67.flows.map(flow=>flow.channels),[8,8]);
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  assert.equal(input('sourcePolicy').value,'fixed');
  assert.ok(!input('sourcePolicy').children.some(option=>option.value==='active'));
- // P2-23: the stub rejects a request the scheduler would reject, instead of
- // echoing every client body back as valid.
+ // Malformed requests also exercise the stub rejection path.
  const rejected=await globalThis.fetch('/api/web/config/playback',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:'fixture-revision',config:{...playback,outputBackend:'aes67',sampleRate:48000,aes67:{flows:[{destIp:'192.0.2.20',port:5006,channels:8,channelOffset:0}]}}})});
- assert.equal(rejected.ok,false,'the PUT stub validates like the scheduler');
+ assert.equal(rejected.ok,false,'the fixture rejects an incomplete playback request');
  await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
+ // Control completion order independently from the normal validation stub.
+ const save=()=>element('configForm').listeners.submit({preventDefault(){}});
+ const edit=(path,value)=>{const item=input(path);item.value=value;item.listeners.input();};
+ const choose=(path,value)=>{edit(path,value);input(path).listeners.change();};
+ const select=backend=>choose('outputBackend',backend);
+ const base={bridgeDll:'D:/bridge.dll',driver:'asio:{fixture}',asioDll:'D:/asio.dll',sampleRate:96000};
+ const response=body=>({ok:true,json:async()=>body});
+ const file=(config,revision='revision-1',exists=true)=>({config,revision,exists,path:'D:/fixture.json'});
+ const pending=[];
+ globalThis.fetch=(url,options={})=>new Promise(resolve=>{
+  pending.push({url,request:options.body&&JSON.parse(options.body),
+   reply:body=>resolve(response(body)),fail:()=>resolve({ok:false,json:async()=>({error:'RevisionConflict'})})});
+ });
+ const reload=async(config,revision,exists)=>{
+  const done=element('playbackTab').onclick();pending.shift().reply(file(config,revision,exists));await done;
+ };
+ const accept=async(revision)=>{
+  const done=save();const entry=pending.shift();assert.ok(entry,element('result').textContent);
+  entry.reply(file(entry.request.config,revision));await done;return entry.request;
+ };
+ await reload({...base,aes67:null},'new',false);
+ assert.equal(input('renderer').value,'roar');
+ assert.equal(Object.hasOwn((await accept('revision-1')).config,'aes67'),false);
+ const master=input('master');
+ edit('master','0.75');const firstSave=save();
+ await save();assert.equal(pending.length,1);
+ const first=pending.shift();assert.equal(first.request.config.master,0.75);
+ edit('master','0.55');first.reply(file(first.request.config,'revision-2'));await firstSave;
+ assert.equal(input('master'),master);assert.equal(master.value,'0.55');
+ assert.equal(element('dirtyState').textContent,'有未保存修改');
+ const second=await accept('revision-3');
+ assert.equal(second.revision,'revision-2');assert.equal(second.config.master,0.55);
+ assert.equal(input('master'),master);
+ const rawSave=save();const rawRequest=pending.shift();
+ element('rawConfig').value='{"stillEditing":';element('rawConfig').listeners.input();
+ rawRequest.reply(file(rawRequest.request.config,'revision-4'));await rawSave;
+ assert.equal(element('rawConfig').value,'{"stillEditing":');await save();assert.equal(pending.length,0);
+ element('toJson').onclick();
+ const oldSave=save();const old=pending.shift();
+ const tab=element('backendTab').onclick();
+ pending.shift().reply(file({version:1,spatialFormat:'WindowsSonic',fullTiming:false},'backend-1'));await tab;
+ const timing=input('fullTiming');timing.checked=true;timing.listeners.input();
+ const backendSave=save();const backend=pending.shift();
+ old.reply(file(old.request.config,'obsolete'));await oldSave;
+ assert.equal(input('fullTiming'),timing);assert.equal(element('save').disabled,true);
+ assert.match(element('revisionInfo').textContent,/backend-1/);
+ timing.checked=false;timing.listeners.input();
+ backend.reply(file(backend.request.config,'backend-2'));await backendSave;
+ assert.equal(input('fullTiming').checked,false);assert.equal(element('dirtyState').textContent,'有未保存修改');
+ const staleSave=save();const stale=pending.shift();
+ await reload({...base,aes67:null});const current=element('result').textContent;
+ stale.fail();await staleSave;assert.equal(element('result').textContent,current);
+ const sameSave=save();const same=pending.shift();
+ await reload({...base,aes67:null},'latest');const sameInput=input('master');
+ same.reply(file(same.request.config,'stale'));await sameSave;
+ assert.equal(input('master'),sameInput);assert.match(element('revisionInfo').textContent,/latest/);
+ const read=element('backendTab').onclick();
+ edit('master','0.25');pending.shift().reply(file({version:1},'backend-3'));await read;
+ assert.equal(input('master').value,'0.25');assert.equal(element('save').disabled,false);
+ assert.equal((await accept('after-read')).config.aes67,null);
+ const inactive={aes67:{name:'Studio',flows:[{port:6012,srcInterfaceIp:'192.0.2.42',payloadType:102,channels:8,channelOffset:0}]},
+  aoip:{name:'draft',futureOption:true},wasapi:{periodFrames:'oops'}};
+ await reload({...base,...inactive});
+ edit('master','0.4');
+ const unchanged=(await accept('opaque')).config;
+ for(const [key,value] of Object.entries(inactive))assert.deepEqual(unchanged[key],value);
+ await reload({...base,outputLayout:'9.1.6',renderer:'lira'});
+ choose('channelOrder','custom');edit('routing.physicalChannels.15','20');
+ edit('outputProcessing.trim.15','0.35');edit('outputProcessing.delayFrames.15','20');
+ select('aoip');edit('aoip.name','unfinished');edit('aoip.txLatencyUs','');
+ select('wasapi');edit('wasapi.endpointId','draft endpoint');edit('master','0.65');
+ select('aes67');edit('aes67.name','draft session');edit('aes67.flows.0.port','6012');
+ select('asio');
+ assert.equal(input('sampleRate').value,'96000');
+ assert.equal(input('renderer').value,'lira');assert.equal(input('outputLayout').value,'9.1.6');
+ assert.equal(input('routing.physicalChannels.15').value,'20');
+ assert.equal(input('outputProcessing.trim.15').value,'0.35');assert.equal(input('outputProcessing.delayFrames.15').value,'20');
+ const roundTrip=(await accept('round-trip')).config;
+ assert.equal(roundTrip.master,0.65);assert.equal(roundTrip.sampleRate,96000);
+ for(const key of ['aoip','wasapi','aes67','lsac'])assert.equal(Object.hasOwn(roundTrip,key),false,key);
+ assert.equal(element('dirtyState').textContent,'其他输出仍有未保存修改');
+ select('aoip');assert.equal(input('aoip.name').value,'unfinished');assert.equal(input('aoip.txLatencyUs').value,'');
+ select('wasapi');assert.equal(input('wasapi.endpointId').value,'draft endpoint');
+ select('aes67');assert.equal(input('aes67.name').value,'draft session');assert.equal(input('aes67.flows.0.port').value,'6012');
+ const legacy={...base,outputBackend:'aes67',sampleRate:48000,aes67:{groupBase:'239.1.0.1',srcInterfaceIp:'192.0.2.42'}};
+ await reload(legacy);
+ assert.ok(element('fields').querySelectorAll('td').some(cell=>cell.textContent==='6 ch · 偏移 6'));
+ const automatic=(await accept('automatic')).config;
+ assert.equal(automatic.aes67.groupBase,'239.1.0.1');assert.equal(automatic.aes67.flows,undefined);
+ const rows=[{destIp:'239.1.0.1',port:6000,channels:8,channelOffset:0},
+  {destIp:'239.1.0.2',port:0,payloadType:105,srcInterfaceIp:'192.0.2.55',channels:4,channelOffset:8}];
+ await reload({...legacy,aes67:{srcInterfaceIp:'192.0.2.42',flows:rows}});
+ const advanced=element('fields').querySelector('details');advanced.open=true;
+ const rowInput=input('aes67.flows.1.port');
+ const explicit=(await accept('explicit')).config;
+ assert.equal(advanced.open,true);assert.equal(input('aes67.flows.1.port'),rowInput);
+ assert.deepEqual(explicit.aes67.flows,rows);
+ assert.equal(rowInput.parentElement.querySelector('small').textContent,'→ 5004');
+ edit('aes67.basePort','6010');assert.equal(rowInput.parentElement.querySelector('small').textContent,'→ 6010');
+ edit('aes67.basePort','');
+ const reset=element('fields').querySelector('button');
+ globalThis.confirm=()=>false;reset.listeners.click();
+ assert.equal(rowInput.value,'0');globalThis.confirm=()=>true;reset.listeners.click();
+ assert.equal(rowInput.value,'');assert.equal(rowInput.placeholder,'5004');
+ edit('aes67.flows.0.destIp','192.0.2.12');assert.equal(rowInput.placeholder,'6002');
+ edit('aes67.srcInterfaceIp','192.0.2.10');
+ const retained=(await accept('reset')).config.aes67;
+ assert.equal(retained.flows[0].srcInterfaceIp,undefined);
+ assert.equal(retained.flows[1].srcInterfaceIp,'192.0.2.55');
+ assert.equal(retained.flows[1].payloadType,105);assert.equal(retained.flows[1].port,undefined);
+ // Full JSON represents one file. Keep unrelated in-memory drafts.
+ const raw=element('rawConfig');
+ const applyRaw=text=>{raw.value=text;raw.listeners.input();element('fromJson').onclick();};
+ await reload({...base,aes67:{name:'Studio',flows:[{destIp:'',port:6000}]}});
+ edit('driver','asio:{draft}');select('aes67');edit('aes67.name','pending');select('aoip');
+ element('toJson').onclick();
+ let conflicts=[];
+ globalThis.confirm=message=>{conflicts.push(message);return false;};
+ element('fromJson').onclick();
+ const synced=JSON.parse(raw.value);
+ applyRaw(JSON.stringify({...synced,master:0.62,aes67:{flows:[{port:6000,destIp:''}],name:'Studio'}}));
+ assert.deepEqual(conflicts,[]);
+ assert.equal(input('master').value,'0.62');
+ select('asio');assert.equal(input('driver').value,'asio:{draft}');
+ select('aoip');element('toJson').onclick();
+ const conflict=JSON.stringify({...JSON.parse(raw.value),driver:'asio:{replacement}'});
+ applyRaw(conflict);
+ assert.equal(conflicts.length,1);assert.match(conflicts[0],/ASIO/i);assert.doesNotMatch(conflicts[0],/AES67/i);
+ assert.equal(raw.value,conflict);assert.equal(input('outputBackend').value,'aoip');
+ await save();assert.equal(pending.length,0);
+ select('asio');assert.equal(input('driver').value,'asio:{draft}');select('aoip');
+ globalThis.confirm=()=>true;element('fromJson').onclick();
+ select('asio');assert.equal(input('driver').value,'asio:{replacement}');
+ select('aes67');assert.equal(input('aes67.name').value,'pending');
+ select('aoip');element('toJson').onclick();
+ const switched=JSON.stringify({...JSON.parse(raw.value),outputBackend:'aes67'});
+ globalThis.confirm=message=>{conflicts.push(message);return false;};
+ applyRaw(switched);assert.equal(input('outputBackend').value,'aoip');assert.match(conflicts.at(-1),/AES67/i);
+ globalThis.confirm=()=>true;
+ const bad='{"driver":"x","\\u0064river":"y"}';
+ const loadBad=element('reload').onclick();
+ pending.shift().reply({...file(null,'repair'),raw:bad,validationError:'DuplicateField'});await loadBad;
+ assert.equal(raw.value,bad);assert.equal(element('save').disabled,true);
+ element('fromJson').onclick();await save();assert.equal(pending.length,0);assert.equal(raw.value,bad);
+ applyRaw(JSON.stringify(base));assert.equal((await accept('fixed')).revision,'repair');
+ applyRaw(bad);assert.equal(input('driver').value,base.driver);await save();assert.equal(pending.length,0);
+ globalThis.confirm=()=>false;element('toJson').onclick();assert.equal(raw.value,bad);
+ globalThis.confirm=()=>true;
+ await reload(base);element('toJson').onclick();
+ applyRaw(JSON.stringify({...JSON.parse(raw.value),driver:'asio:{raw-edit}'}));
+ select('aoip');
+ assert.equal((await accept('preserve-private')).config.driver,base.driver);
+ assert.equal(element('dirtyState').textContent,'其他输出仍有未保存修改');
+ select('asio');assert.equal(input('driver').value,'asio:{raw-edit}');
+ assert.equal((await accept('finish-private')).config.driver,'asio:{raw-edit}');
+ assert.equal(element('dirtyState').textContent,'已保存，未自动应用');
+ const lossy='{"driver":"asio:{fixture}","aes67":{"future":9007199254740993}}';
+ const getLossy=element('reload').onclick();
+ pending.shift().reply({...file(JSON.parse(lossy),'precise'),raw:lossy});await getLossy;
+ assert.equal(element('save').disabled,true);assert.equal(raw.value,lossy);
+ assert.match(element('result').textContent,/precision|无损/);assert.match(element('revisionInfo').textContent,/precise/);
+ applyRaw('{"sourceStream":1.00000000000000001}');await save();assert.equal(pending.length,0);
+ applyRaw(JSON.stringify(base));assert.equal((await accept('repaired')).revision,'precise');
+ edit('sourceStream','1.00000000000000001');await save();assert.equal(pending.length,0);
+ const ordinary='{"master":0.1,"sampleRate":48000.0,"sourceStream":1e0}';
+ const getOrdinary=element('reload').onclick();
+ pending.shift().reply({...file(JSON.parse(ordinary)),raw:ordinary});await getOrdinary;
+ assert.equal(raw.value,JSON.stringify(JSON.parse(ordinary),null,2));assert.equal(element('save').disabled,false);
+ const putLossy=save();pending.shift().reply({...file(JSON.parse(lossy),'post-save'),raw:lossy});await putLossy;
+ assert.equal(element('save').disabled,true);assert.equal(raw.value,lossy);
+ assert.match(element('revisionInfo').textContent,/post-save/);
+ const disabledBlocks={lsac:{enabled:false,limiter:'draft',virtualBass:42},
+  pcmCapture:{enabled:false,sourcePid:'oops',inputEndpointId:'saved',captureDll:42},
+  wasapiUpmix:{enabled:false,cpuFallbackDll:'',modelPath:['unresolved']}};
+ await reload({...base,sourcePolicy:'unified',...disabledBlocks});
+ assert.equal(input('driver').value,base.driver);
+ edit('master','0.8');
+ const kept=(await accept('disabled')).config;
+ for(const [key,block] of Object.entries(disabledBlocks))assert.deepEqual(kept[key],block);
+ console.log('PASS JSON draft conflicts, duplicate detection, raw repair and disabled module preservation');
+ assert.equal(pending.length,0);
+ console.log('PASS delayed saves and reads, page ownership, opaque inactive blocks, output drafts, read-only estimates and explicit overrides');
  console.log('PASS configuration page renders fields, submits shared JSON, switches renderer/routing, guards unsynced raw JSON, edits AES67, shows per-flow rows on every layout, derives and overrides multi-flow destinations, preserves AES67 settings across backend switches and loads backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}

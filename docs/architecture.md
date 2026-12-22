@@ -2,7 +2,12 @@
 
 FSA owns the user session and spatial-mode arbitration. The Zig scheduler
 coordinates startup, capture, rendering and shutdown. The web management
-panel edits playback JSON through the scheduler.
+panel reads and saves versioned playback JSON through the independent Zig
+web host. FSA controls when a session starts or stops.
+
+Each output has its own draft in the editor. Session startup uses shared
+settings and the selected output. The AES67 adapter resolves inherited flow
+settings when validating and starting that session.
 
 Native spatial capture forwards object PCM and metadata through the Rust
 receiver. Optional MFT decoding provides an additional spatial source.

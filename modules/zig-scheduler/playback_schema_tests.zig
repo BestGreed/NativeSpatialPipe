@@ -64,9 +64,9 @@ test "AES67 schema block matches the disabled-by-default transport contract" {
     defer allocator.free(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
-    const aes67 = field(field(parsed.value, "properties"), "aes67");
+    const aes67 = field(field(parsed.value, "$defs"), "aes67");
     try std.testing.expect(aes67 == .object);
-    try std.testing.expectEqual(@as(usize, 2), items(field(aes67, "type")).len);
+    try std.testing.expectEqualStrings("object", field(aes67, "type").string);
     const additional = field(aes67, "additionalProperties");
     try std.testing.expect(additional == .bool and !additional.bool);
     // flows are optional now: auto/single derive them from groupBase.
@@ -127,12 +127,18 @@ test "AES67 conditional branch requires config and 48 kHz while ASIO/AoIP/WASAPI
     try std.testing.expect(containsString(source_policy, "fixed"));
     try std.testing.expect(containsString(source_policy, "unified"));
     try std.testing.expect(!containsString(source_policy, "active"));
-    try std.testing.expectEqualStrings("object", field(field(thenProperties, "aes67"), "type").string);
+    try std.testing.expectEqualStrings("#/$defs/aes67", field(field(thenProperties, "aes67"), "$ref").string);
     // The renderer rate must equal the (now 48 kHz-only) AES67 rate, otherwise
     // the module would timestamp 48 kHz frames at a different cadence.
     try std.testing.expectEqual(@as(i64, 48_000), field(field(thenProperties, "sampleRate"), "const").integer);
     const asio = findBranch(all, "asio");
     const aoip = findBranch(all, "aoip").?;
+    const properties = field(parsed.value, "properties");
+    for ([_][]const u8{ "aoip", "aes67", "wasapi", "driver", "asioDll" }) |name| {
+        try std.testing.expectEqual(@as(usize, 0), field(properties, name).object.count());
+        try std.testing.expect(field(field(parsed.value, "$defs"), name) == .object);
+    }
+    try std.testing.expectEqualStrings("#/$defs/aoip", field(field(field(field(aoip, "then"), "properties"), "aoip"), "$ref").string);
     const wasapi = findBranch(all, "wasapi").?;
     try std.testing.expect(asio == null); // ASIO is the final else branch, not a named one.
     try std.testing.expect(containsString(field(field(aoip, "then"), "required"), "aoip"));
@@ -195,23 +201,23 @@ test "every schema backend enum value is accepted by runtime validation" {
     try std.testing.expectError(error.InvalidOutputBackend, unknown.validate());
 }
 
-test "flows sub-schema persists a full per-flow destination tuple with Plan A defaults" {
+test "flows sub-schema requires the first destination and preserves derived ports" {
     const allocator = std.testing.allocator;
     const bytes = try read(allocator, "playback.schema.json");
     defer allocator.free(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
-    const aes67 = field(field(parsed.value, "properties"), "aes67");
+    const aes67 = field(field(parsed.value, "$defs"), "aes67");
     const flows = field(field(aes67, "properties"), "flows");
     const flow_items = field(flows, "items");
-    // Every flow row must declare its own destination; channels stay required.
-    try std.testing.expect(containsString(field(flow_items, "required"), "destIp"));
+    const prefix = items(field(items(field(flows, "allOf"))[0], "prefixItems"))[0];
+    try std.testing.expect(containsString(field(prefix, "required"), "destIp"));
+    try std.testing.expect(!containsString(field(flow_items, "required"), "destIp"));
     try std.testing.expect(containsString(field(flow_items, "required"), "channels"));
     const properties = field(flow_items, "properties");
-    // Plan A default: a flow row without a port entry resolves to the AES67
-    // default 5004 (multiple flows may share it with distinct groups).
-    try std.testing.expectEqual(@as(i64, 5004), field(field(properties, "port"), "default").integer);
-    try std.testing.expectEqual(@as(i64, cfg.default_port), field(field(properties, "port"), "default").integer);
+    const port = field(properties, "port");
+    try std.testing.expect(field(port, "default") == .null);
+    try std.testing.expectEqual(@as(i64, 0), field(items(field(port, "anyOf"))[0], "const").integer);
     // Per-flow egress override exists and defaults to inheriting the session value.
     const source = field(properties, "srcInterfaceIp");
     try std.testing.expectEqualStrings("string", field(source, "type").string);
@@ -226,4 +232,31 @@ test "flows sub-schema persists a full per-flow destination tuple with Plan A de
     try std.testing.expect(std.mem.indexOf(u8, description.string, "Optional explicit flows") != null);
     try std.testing.expect(std.mem.indexOf(u8, description.string, "16ch = 2 x 8ch") != null);
     try std.testing.expect(std.mem.indexOf(u8, description.string, "5004") != null);
+}
+
+test "schema keeps timing on ASIO and optional module payloads behind strict switches" {
+    const a = std.testing.allocator;
+    const bytes = try read(a, "playback.schema.json");
+    defer a.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const props = field(parsed.value, "properties");
+    const wasapi = findBranch(field(parsed.value, "allOf"), "wasapi").?;
+    const asio = field(field(wasapi, "else"), "properties");
+    for ([_][]const u8{ "clockSync", "bufferFrames", "prebufferFrames" }) |name| {
+        try std.testing.expectEqual(@as(usize, 0), field(props, name).object.count());
+        try std.testing.expect(field(field(asio, name), "type") == .string);
+    }
+    const networks = field(field(field(parsed.value, "$defs"), "aoip"), "properties");
+    try std.testing.expectEqual(@as(i64, 4800), field(field(networks, "prebufferFrames"), "maximum").integer);
+    for ([_][]const u8{ "pcmCapture", "lsac", "wasapiUpmix", "browserIdentity" },
+        [_][]const u8{ "sourcePid", "gain", "modelPath", "leaseMs" }) |name, payload| {
+        const module = field(props, name);
+        const controls = field(module, "properties");
+        try std.testing.expect(!field(module, "additionalProperties").bool);
+        try std.testing.expectEqualStrings("boolean", field(field(controls, "enabled"), "type").string);
+        try std.testing.expectEqualStrings("#/$defs/enabled", field(field(module, "if"), "$ref").string);
+        try std.testing.expectEqual(@as(usize, 0), field(controls, payload).object.count());
+        try std.testing.expect(field(field(field(module, "then"), "properties"), payload).object.count() > 0);
+    }
 }

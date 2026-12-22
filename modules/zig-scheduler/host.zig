@@ -284,18 +284,31 @@ fn reportPcmUnavailable(out: []const u8, err: anyerror) !void {
     try u.writeJson(path, .{ .state = "unavailable", .errorName = @errorName(err), .spatialCaptureAction = "unchanged" });
 }
 
-fn publishReady(out: []const u8, event: c.HANDLE) !void {
+fn publishReady(out: []const u8, event: c.HANDLE, startup: *const aes67_module.Startup) !void {
     if (event) |handle| {
+        try startup.check();
         if (c.SetEvent(handle) == 0) return error.ReadyEventSignal;
         return;
     }
     // Diagnostic host invocations without an orchestrator use the file marker.
     const path = try u.join(&.{ out, "ready.txt" });
     defer a.free(path);
+    try startup.check();
     try u.write(path, "ready");
 }
 
 pub fn run(args: []const []const u8, root: []const u8) !void {
+    // Run all error cleanup before translating a requested cancellation to
+    // clean termination. A failed join or Hook teardown is still an error.
+    var retired = true;
+    runSession(args, root, &retired) catch |err| {
+        if (err != error.SessionCancelled) return err;
+    };
+    if (!retired) return error.Aes67RetirementFailed;
+}
+
+fn runSession(args: []const []const u8, root: []const u8, retired: *bool) !void {
+    const entered = std.os.windows.QueryPerformanceCounter();
     const out = u.option(args, "--out") orelse return error.OutputRequired;
     const pid = try std.fmt.parseInt(u32, u.option(args, "--pid") orelse return error.PidRequired, 10);
     const owner = try std.fmt.parseInt(u32, u.option(args, "--owner-pid") orelse return error.OwnerRequired, 10);
@@ -324,6 +337,9 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if(u.option(args,key)!=null) return error.DuplicatePlaybackConfiguration;
         }
     }
+    const aes67_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"aes67")) settings.value.aes67 else null) else null;
+    var startup = if (aes67_profile != null) try aes67_module.Startup.init(args, stopFile, entered) else aes67_module.Startup{};
+    try startup.check();
     const output_layout=if(desktop) |settings| (try settings.value.preset()).id else u.option(args,"--output-layout") orelse "7.1.4";
     const preset=@import("layout_presets.zig").get(output_layout) orelse return error.UnsupportedOutputLayout;
     const output_channels=preset.labels.len;
@@ -338,9 +354,16 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     var pipeline_storage: [4]n.Pipeline = undefined;
     const pipelines = pipeline_storage[0..if (unified) @as(usize, 1) else 4];
     var initialized_pipelines: usize = 0;
+    var aes67_pipeline: ?*n.Pipeline = null;
     var capture_may_have_started = false;
     errdefer if (!capture_may_have_started) {
-        for (pipelines[0..initialized_pipelines]) |*pipeline| pipeline.close();
+        for (pipelines[0..initialized_pipelines]) |*pipeline| {
+            // The AES67 defer already tried to join this writer. If it could
+            // not prove completion, destroy would re-enter native finish.
+            // Keep the producer with the live callback until process exit.
+            if (pipeline == aes67_pipeline and !pipeline.finished) continue;
+            pipeline.close();
+        }
     };
     const requested_renderer = if(desktop) |settings| settings.value.renderer else u.option(args,"--renderer") orelse "roar";
     const selection = try @import("desktop_playback.zig").select(
@@ -382,6 +405,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     }
     const pcm_settings=if(desktop) |settings| settings.value.pcmCapture else null;
     var pcm:?@import("pcm_capture.zig").Session=null;
+    try startup.check();
     if(pcm_settings) |settings| {if(settings.enabled) {
         if(@import("pcm_capture.zig").Session.init(settings,desktop.?.value,pid,out,radius_scaled,radius_reference,lira_dll,preset.code,if (unified) &pipelines[0] else null)) |session| {pcm=session;} else |err| {
             reportPcmUnavailable(out, err) catch {};
@@ -389,6 +413,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         }
     }}
     defer if(pcm) |*session| session.deinit();
+    try startup.check();
     // Explicit opt-in, fixed selected source; no automatic switching/merging.
     var audio: ?*playback.Session = null;
     var audio_source: usize = 0;
@@ -402,9 +427,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const aoip_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"aoip")) settings.value.aoip else null) else null;
     const aoip_enabled=aoip_path!=null or aoip_profile!=null;
     const wasapi_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"wasapi")) settings.value.wasapi else null) else null;
-    const aes67_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"aes67")) settings.value.aes67 else null) else null;
     var aes67: ?aes67_module.Session = null;
-    var aes67_pipeline: ?*@TypeOf(pipelines[0]) = null;
     var wasapi:?@import("wasapi_control.zig").Session=null;
     const wasapi_source:usize=if(desktop) |settings| @intCast(settings.value.sourceStream) else 0;
     const wasapi_pipeline=if(pcm_settings!=null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput) &pcm.?.pipeline.? else &pipelines[wasapi_source];
@@ -462,11 +485,11 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (aes67_pipeline) |pipeline| {
             // Only a joined writer proves that the DLL callback is no longer
             // reachable. Before capture starts, this host can join it directly.
-            // Every wait is bounded: a stuck capture side must not turn process
-            // shutdown into an infinite sleep (FSA can only kill the child).
-            const deadline = std.time.milliTimestamp() + @as(i64, session.stop_timeout_ms) + 10_000;
+            // Bound retries. The native finish itself joins synchronously.
+            const budget = @as(u64, session.stop_timeout_ms) + 10_000;
+            const deadline = c.GetTickCount64() + budget;
             if (!capture_may_have_started) {
-                while (!pipeline.finished and std.time.milliTimestamp() < deadline) {
+                while (!pipeline.finished and c.GetTickCount64() < deadline) {
                     var summary = pipeline.finish() catch {
                         c.Sleep(200);
                         continue;
@@ -474,14 +497,14 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
                     summary.deinit();
                 }
             }
-            while (!pipeline.finished and std.time.milliTimestamp() < deadline) c.Sleep(200);
+            while (!pipeline.finished and c.GetTickCount64() < deadline) c.Sleep(200);
             if (!pipeline.finished) {
-                std.log.err("AES67 pipeline did not finish within {d} ms; keeping the module loaded instead of unloading a live callback", .{session.stop_timeout_ms + 10_000});
+                std.log.err("AES67 pipeline did not finish within {d} ms; keeping the module loaded instead of unloading a live callback", .{budget});
                 // Leave the DLL loaded: its submit callback may still be reachable.
                 safe_to_close = false;
             }
         }
-        if (safe_to_close) session.close();
+        retired.* = safe_to_close and session.close();
     };
     if (aes67_profile != null) {
         if (aoip_enabled or wasapi_profile != null) return error.DuplicateOutputBackend;
@@ -495,10 +518,16 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const source: usize = settings.sourceStream;
         if (source >= pipelines.len) return error.InvalidAes67Stream;
         const target = &pipelines[source];
+        try startup.check();
         aes67 = try aes67_module.Session.open(root, settings);
-        try aes67.?.start();
+        // Bound retries on a cancelled startup even for profiles with lengthy
+        // drain settings. Restore the requested drain budget once ready.
+        aes67.?.stop_timeout_ms = @min(settings.drainTimeoutMs, 5_000);
+        try aes67.?.start(&startup);
+        try startup.check();
         try target.bindAes67(settings.processingConfig(), &aes67_module.Interop.submit, aes67.?.interopContext());
         aes67_pipeline = target;
+        try startup.check();
     }
     if (if(aoip_enabled or wasapi_profile!=null or aes67_profile!=null) @as(?[]const u8,null) else if(desktop) |settings| @as(?[]const u8,settings.value.driver) else u.option(args, "--asio-driver")) |driver| {
         const device_dll = if(desktop) |settings| settings.value.asioDll else u.option(args, "--asio-dll") orelse return error.AsioDllRequired;
@@ -588,6 +617,12 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         .pipeline = slot, .dynamic_objects = 0, .last_progress_ms = 0, .eligible = false,
     };
     // PCM ingress begins only after every output callback has been configured.
+    // On pre-Hook cancellation join shared PCM ingress before its renderer.
+    errdefer if (aes67 != null and !capture_may_have_started) {
+        if (pcm) |*session| session.stopAndFinish();
+    };
+    if (aes67) |*session| try session.checkRunning();
+    try startup.check();
     if (pcm) |*session| {
         session.startIngress() catch |err| {
             reportPcmUnavailable(out, err) catch {};
@@ -596,7 +631,9 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         };
     }
     // Resolve the current layout before checking the live Hook baseline.
+    try startup.check();
     if (!fixture) n.refreshProfile(root, u.option(args, "--python") orelse "python.exe");
+    try startup.check();
     var hook = try n.Hook.init(root, out, pid, owner, created, fixture);
     defer {
         u.remove(hook.path);
@@ -604,6 +641,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     }
     if (!fixture) {
         const legacy = try u.checkModules(pid);
+        try startup.check();
         var baseline = try hook.call("baseline");
         defer baseline.deinit();
         if (!u.yes(u.field(baseline.value, "baselineVerified"))) return error.BaselineNotVerified;
@@ -619,6 +657,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     try n.Hook.text(&hook.config.event, receiver.event);
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
+    try startup.check();
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified,
         .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null,
@@ -638,6 +677,12 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     };
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };
     var recordThread:?std.Thread = if(recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
+    errdefer if (recordThread) |worker| {
+        recorder.stop.store(true, .release);
+        worker.join();
+    };
+    if (aes67) |*session| try session.checkRunning();
+    try startup.check();
     // Establish cleanup before the first Hook activation attempt, including timeouts.
     capture_may_have_started = true;
     var activation = hook.call("start") catch |err| {
@@ -658,11 +703,12 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             return err;
         };
     }
-    publishReady(out, ready_event) catch |err| {
+    publishReady(out, ready_event, &startup) catch |err| {
         if (pcm) |*session| session.stopAndFinish();
         try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
         return err;
     };
+    if (aes67) |*session| session.stop_timeout_ms = desktop.?.value.drainTimeoutMs;
     const deadline = if (duration_ms) |ms| c.GetTickCount64() + ms else std.math.maxInt(u64);
     var nextCheck: u64 = 0;
     var reportedAoipFault:u32=0;
@@ -737,6 +783,11 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
 }
 
 fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8) !void {
+    var bridge_joined = false;
+    errdefer if (!bridge_joined) {
+        bridge.stop.store(true, .release);
+        thread.join();
+    };
     // Never free a mapping/renderer until Hook stop and receiver join are proven.
     var stats: ?std.json.Parsed(u.Value) = null;
     while (stats == null) {
@@ -776,6 +827,7 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
     // destroying that handle; the final tap drain below covers pending output.
     bridge.stop.store(true, .release);
     thread.join();
+    bridge_joined = true;
     var report = while (true) {
         const r = receiver.finish() catch {
             c.Sleep(1000);
@@ -787,6 +839,7 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
     try receiver.close();
     recorder.stop.store(true, .release);
     if(recordThread.*) |worker| worker.join();
+    recordThread.* = null;
     // Renderer finish joins its producer; drain EOS from still-live tap handles
     // only after the bridge thread has joined, before destroying each pipeline.
     bridge.socket = c.socket(c.AF_INET, c.SOCK_DGRAM, c.IPPROTO_UDP);

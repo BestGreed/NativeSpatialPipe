@@ -71,7 +71,7 @@ adjust your devices and wiring.
 | Node | Settings |
 | --- | --- |
 | Renderer/output | Driver or endpoint, layout and sample rate. Start with the ROAR OLR preset. |
-| [AES67](aes67-output.md) | In a build with AES67, select the sending interface, PTP domain and receiver destinations. Restart the session after saving. |
+| [AES67](aes67-output.md) | Select the sending interface, PTP domain and receiver destinations. Leave automatic fields blank to keep them linked to the first flow or session defaults. |
 | ASIO routing | Match speaker names to physical outputs, starting at 1, and check the routing preview. |
 | AoIP | Sending-interface IPv4, device name, PTP master and receiver subscriptions. Start with the generated identity, TX latency and buffers. |
 | LSAC | Physical endpoint, matched filter and shared/exclusive mode. Start with shared mode and 7.1.4-to-stereo output. |
@@ -82,14 +82,21 @@ adjust your devices and wiring.
 | Diagnostics | Enable recording, statistics or snapshots for troubleshooting and check disk space. |
 | Backend defaults | Set startup defaults and restart the corresponding backend service. |
 
-Select Validate and save, then apply changes:
+The page keeps a separate draft for each output. For example, switching from
+96 kHz ASIO to a 48 kHz network output and back restores the ASIO rate.
+**Validate and save** writes the selected output and shared controls such as
+master gain. Other unsaved output drafts stay on this page until you reload
+or close it. Edits made while a save is in progress remain unsaved.
 
-1. Ordinary playback and DSP: stop and restart NSp.
-2. Output backend or AoIP parameters: exit and reopen FSA, then start NSp.
-3. Backend startup defaults: restart the corresponding backend service.
+- Restart FSA after changing the output backend or the resident AoIP settings.
+- Restart NSp for ordinary playback, DSP or AES67 sender changes.
+- Restart the backend service for changes to its startup defaults.
 
-For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
-the form before saving. Use FSA for start/stop, endpoint modes and emergency stop.
+Apply advanced JSON to the form before saving. Review any draft replacement
+prompt. If the file changed elsewhere, keep a copy of your edits before
+reloading. If duplicate keys or a number the browser would round prevent
+editing, correct the original JSON and apply it to the form again.
+Use FSA for start, stop, endpoint modes and emergency stop.
 
 ## Recovery and updates
 

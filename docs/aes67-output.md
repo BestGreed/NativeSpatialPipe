@@ -17,8 +17,9 @@ lock, subscriptions and channel assignments.
    the local sending interface's IPv4 address in `srcInterfaceIp` and use a
    different multicast group for each flow. Check any per-flow interface
    overrides when adapting the examples.
-4. Match the receiver's format, packet time and RTP ports. Save and start
-   a new session. If switching from resident Inferno AoIP, restart FSA first.
+4. Match the receiver's format, packet time and RTP ports. Save the file.
+   Restart FSA when changing the output backend. If AES67 is already selected,
+   restart playback to use the new sender settings.
 
 ## Plan the flows
 
@@ -35,6 +36,29 @@ for L24 or three for L16.
 Flow offsets start at zero and must cover the layout exactly once.
 An optional `channelMap` gives the source index for each transmitted channel.
 Check this order against the receiver, especially for the 16-channel example.
+
+## Automatic destinations and ports
+
+The editor previews automatic values in empty fields. Saving keeps those
+fields automatic. A preview describes the configuration, not receiver status.
+
+For a fully automatic layout, set `groupBase` and omit `flows`. For explicit
+rows, set the first destination. A later row with an empty destination uses
+the same unicast address or the next multicast group for its row index.
+Leave the per-flow source interface empty to use the session interface.
+
+| Later row | Port used |
+| --- | --- |
+| Automatic unicast address, port omitted | First effective port plus twice the zero-based row index |
+| Multicast or manually entered address, port omitted | `basePort`, default 5004 |
+| Explicit `port: 0` | `basePort` |
+| Explicit nonzero port | The specified even RTP port |
+
+For example, with a first unicast port of 6000 and `basePort` set to 5004,
+an automatic second row uses 6002. Change the first port to 6010 and the
+second follows it to 6012. Enter 0 on that row to use 5004 instead.
+
+## Troubleshooting
 
 If startup times out, check that the sending interface can see the PTPv2
 grandmaster in the selected domain. For silent channels, check the receiver's

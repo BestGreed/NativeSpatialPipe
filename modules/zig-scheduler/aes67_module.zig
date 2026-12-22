@@ -75,6 +75,56 @@ const join_timeout = -6;
 const unspecified_ip = [4]u8{ 0, 0, 0, 0 };
 
 const queue_full = -7;
+const cancelled = -11;
+const ShouldCancel = *const fn (*anyopaque) callconv(.C) c_int;
+
+/// Only the control thread reads the stop file. The optional deadline is the
+/// orchestrator's absolute Stopwatch timestamp (Windows QPC), including time
+/// already spent loading the host, pipelines and telemetry service.
+pub const Startup = struct {
+    stop_file: ?[]const u8 = null,
+    cutoff: ?u64 = null,
+    failure: ?anyerror = null,
+
+    pub fn init(args: []const []const u8, stop_file: []const u8, entered: u64) !Startup {
+        const frequency = std.os.windows.QueryPerformanceFrequency();
+        // A legacy managed caller may supply only a ready event. In that case
+        // start the same budget at host entry. Direct diagnostic launches keep
+        // the configured PTP timeout. Never extend an earlier caller deadline.
+        const managed = u.flag(args, "--ready-event") and !u.flag(args, "--fixture");
+        var deadline: ?u64 = if (managed) entered +| (50 * frequency) else null;
+        if (u.flag(args, "--startup-deadline-qpc")) {
+            const raw = u.option(args, "--startup-deadline-qpc") orelse return error.InvalidStartupDeadline;
+            const explicit = try std.fmt.parseInt(u64, raw, 10);
+            deadline = @min(explicit, deadline orelse explicit);
+        }
+        return .{
+            .stop_file = stop_file,
+            .cutoff = if (deadline) |end| end -| (5 * frequency) else null,
+        };
+    }
+
+    pub fn check(self: *const Startup) !void {
+        if (self.failure) |err| return err;
+        const path = self.stop_file orelse return;
+        if (std.fs.cwd().access(path, .{})) |_| {
+            return error.SessionCancelled;
+        } else |err| if (err != error.FileNotFound) return err;
+        if (self.cutoff) |limit| {
+            if (std.os.windows.QueryPerformanceCounter() >= limit) return error.SessionStartupTimeout;
+        }
+    }
+
+    fn shouldCancel(context: *anyopaque) callconv(.C) c_int {
+        const self: *Startup = @ptrCast(@alignCast(context));
+        self.check() catch |err| {
+            self.failure = err;
+            return 1;
+        };
+        return 0;
+    }
+};
+
 pub const Interop = struct {
     handle: *anyopaque,
     submit_fn: *const @TypeOf(@import("output_stream.zig").publishPool),
@@ -92,7 +142,7 @@ pub const Interop = struct {
 pub const Session = struct {
     const Create = *const fn (*?*anyopaque) callconv(.C) c_int;
     const Configure = *const fn (*anyopaque, *const Config) callconv(.C) c_int;
-    const Start = *const fn (*anyopaque) callconv(.C) c_int;
+    const Start = *const fn (*anyopaque, ShouldCancel, *anyopaque) callconv(.C) c_int;
     const Retire = *const fn (*anyopaque, u32) callconv(.C) c_int;
     const Poll = *const fn (*anyopaque, *Event) callconv(.C) c_int;
     const Submit = *const @TypeOf(@import("output_stream.zig").publishPool);
@@ -197,7 +247,8 @@ pub const Session = struct {
         errdefer lib.close();
         const create = try u.symbol(Create, &lib, "nsp_aes67_create");
         const configure = try u.symbol(Configure, &lib, "nsp_aes67_configure");
-        const start_fn = try u.symbol(Start, &lib, "nsp_aes67_start");
+        // Fail before creating a session if an older DLL cannot be cancelled.
+        const start_fn = try u.symbol(Start, &lib, "nsp_aes67_start_cancellable");
         const stop_fn = try u.symbol(Retire, &lib, "nsp_aes67_stop");
         const close_fn = try u.symbol(Retire, &lib, "nsp_aes67_close");
         const poll_fn = try u.symbol(Poll, &lib, "nsp_aes67_poll_lifecycle_event");
@@ -218,9 +269,11 @@ pub const Session = struct {
             .interop = interop };
     }
 
-    pub fn start(self: *Session) !void {
-        // Synchronous ABI call. The module owns the configured PTP deadline.
-        try check("start", self.start_fn(self.handle));
+    pub fn start(self: *Session, startup: *Startup) !void {
+        try startup.check();
+        const result = self.start_fn(self.handle, Startup.shouldCancel, startup);
+        try startup.check();
+        try check("start", result);
         try self.checkRunning();
     }
 
@@ -259,26 +312,28 @@ pub const Session = struct {
         if (!self.stopped) return error.Aes67MissingStopCompleteEvent;
     }
 
-    pub fn close(self: *Session) void {
+    pub fn close(self: *Session) bool {
         // A timed-out join leaves the handle valid. Retry until the module
         // confirms that it can be unloaded, but never sleep forever: the host
         // process may exit and an unloadable module must stay loaded instead of
         // hanging shutdown. Unloading the library while the handle is live
         // would leave a dangling callback, so the timeout leaves it loaded.
-        const deadline = std.time.milliTimestamp() + @as(i64, self.stop_timeout_ms) + 5_000;
+        const budget = @as(u64, self.stop_timeout_ms) + 5_000;
+        const deadline = u.c.GetTickCount64() + budget;
         while (true) {
-            const result = self.close_fn(self.handle, self.stop_timeout_ms);
+            const remaining = deadline -| u.c.GetTickCount64();
+            const result = self.close_fn(self.handle, @intCast(@min(remaining, self.stop_timeout_ms)));
             if (result == 0) {
                 u.a.destroy(self.interop);
                 self.lib.close();
-                return;
+                return true;
             }
             std.log.err("AES67 close could not retire the backend (code {d})", .{result});
-            if (std.time.milliTimestamp() >= deadline) {
-                std.log.err("AES67 close exceeded its {d} ms budget; keeping the module loaded", .{self.stop_timeout_ms + 5_000});
-                return;
+            if (u.c.GetTickCount64() >= deadline) {
+                std.log.err("AES67 close exceeded its {d} ms budget; keeping the module loaded", .{budget});
+                return false;
             }
-            u.c.Sleep(200);
+            u.c.Sleep(@intCast(@min(200, deadline -| u.c.GetTickCount64())));
         }
     }
 };
@@ -295,6 +350,38 @@ test "prebuffer is expressed in milliseconds for every packet time" {
     try std.testing.expectEqual(@as(u32, 10), prebufferMilliseconds(960, 96_000));
 }
 
+test "AES67 startup honours stop file before the managed deadline and latches cancellation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const dir = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir);
+    const path = try std.fs.path.join(alloc, &.{ dir, "stop" });
+    defer alloc.free(path);
+    const entered = std.os.windows.QueryPerformanceCounter();
+    var direct = try Startup.init(&.{}, path, entered);
+    try std.testing.expectEqual(@as(c_int, 0), Startup.shouldCancel(&direct));
+    const legacy = try Startup.init(&.{ "--ready-event", "test" }, path, entered);
+    try std.testing.expectEqual(entered + 45 * std.os.windows.QueryPerformanceFrequency(), legacy.cutoff.?);
+    const capped = try Startup.init(&.{ "--ready-event", "test", "--startup-deadline-qpc", "18446744073709551615" }, path, entered);
+    try std.testing.expectEqual(legacy.cutoff, capped.cutoff);
+    try std.testing.expectError(error.InvalidStartupDeadline, Startup.init(&.{"--startup-deadline-qpc"}, path, entered));
+    var fixture = try Startup.init(&.{ "--fixture", "--ready-event", "test" }, path, entered);
+    try std.testing.expect(fixture.cutoff == null);
+    try fixture.check();
+    const deadline = std.os.windows.QueryPerformanceCounter() + 5 * std.os.windows.QueryPerformanceFrequency();
+    var buffer: [32]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{d}", .{deadline});
+    const expired = try Startup.init(&.{ "--startup-deadline-qpc", text }, path, entered);
+    try std.testing.expectError(error.SessionStartupTimeout, expired.check());
+    (try tmp.dir.createFile("stop", .{})).close();
+    try std.testing.expectError(error.SessionCancelled, expired.check());
+    try std.testing.expectEqual(@as(c_int, 1), Startup.shouldCancel(&direct));
+    try tmp.dir.deleteFile("stop");
+    try std.testing.expectError(error.SessionCancelled, direct.check());
+    try fixture.check();
+}
+
 fn check(operation: []const u8, code: c_int) !void {
     if (code == 0) return;
     std.log.err("AES67 {s} failed (code {d})", .{ operation, code });
@@ -302,6 +389,7 @@ fn check(operation: []const u8, code: c_int) !void {
         -3 => error.Aes67NetworkIo,
         -4 => error.Aes67TimestampUnavailable,
         -5 => error.Aes67LockTimeout,
+        cancelled => error.SessionCancelled,
         // EXTENSION: gm mode requested without a readable interface MAC.
         -10 => error.Aes67PtpIdentityUnavailable,
         join_timeout => error.Aes67JoinTimeout,

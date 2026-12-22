@@ -8,13 +8,16 @@ extern "C" {
 
 typedef struct NspAes67 NspAes67;
 typedef void (*NspAes67Release)(void *token);
+/* Called synchronously on the start caller's thread only. Return nonzero
+ * to cancel. Do not re-enter the session. Neither argument is retained. */
+typedef int (*NspAes67ShouldCancel)(void *context);
 
 enum {
     NSP_AES67_OK = 0, NSP_AES67_INVALID = -22, NSP_AES67_STATE = -2,
     NSP_AES67_IO = -3, NSP_AES67_TIMESTAMP_UNAVAILABLE = -4,
     NSP_AES67_LOCK_TIMEOUT = -5, NSP_AES67_JOIN_TIMEOUT = -6,
     NSP_AES67_QUEUE_FULL = -7, NSP_AES67_WORKER_FAILURE = -8,
-    NSP_AES67_BUFFER_TOO_SMALL = -9
+    NSP_AES67_BUFFER_TOO_SMALL = -9, NSP_AES67_CANCELLED = -11
 };
 enum { NSP_AES67_AUTO = 0, NSP_AES67_SOFTWARE = 1, NSP_AES67_HARDWARE = 2 };
 enum { NSP_AES67_STARTED = 1, NSP_AES67_SENDER_EXITED = 2,
@@ -110,6 +113,10 @@ typedef struct NspAes67RingStats {
 int nsp_aes67_create(NspAes67 **out);
 int nsp_aes67_configure(NspAes67 *session, const NspAes67Config *config);
 int nsp_aes67_start(NspAes67 *session);
+/* Additive entry point. After cancellation call stop/close as for a startup
+ * timeout. A pending worker remains owned by the session until joined. */
+int nsp_aes67_start_cancellable(NspAes67 *session,
+    NspAes67ShouldCancel should_cancel, void *context);
 int nsp_aes67_stop(NspAes67 *session, uint32_t join_timeout_ms);
 int nsp_aes67_poll_lifecycle_event(NspAes67 *session, NspAes67Event *out);
 int nsp_aes67_counters(NspAes67 *session, NspAes67Counters *out);

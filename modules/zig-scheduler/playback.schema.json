@@ -87,17 +87,8 @@
       "type": "string",
       "default": ""
     },
-    "asioDll": {
-      "type": "string",
-      "minLength": 0,
-      "maxLength": 1024,
-      "description": "Absolute path; runtime additionally validates Windows path syntax and NUL exclusion."
-    },
-    "driver": {
-      "type": "string",
-      "pattern": "^(asio:.*)?$",
-      "maxLength": 4095
-    },
+    "asioDll": {},
+    "driver": {},
     "sourceStream": {
       "type": "integer",
       "minimum": 0,
@@ -118,12 +109,7 @@
       "maximum": 384000,
       "default": 48000
     },
-    "bufferFrames": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 65536,
-      "default": 0
-    },
+    "bufferFrames": {},
     "master": {
       "type": "number",
       "minimum": 0,
@@ -328,16 +314,8 @@
         }
       }
     },
-    "clockSync": {
-      "type": "boolean",
-      "default": true
-    },
-    "prebufferFrames": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 48000,
-      "default": 0
-    },
+    "clockSync": {},
+    "prebufferFrames": {},
     "startupTimeoutMs": {
       "type": "integer",
       "minimum": 0,
@@ -417,11 +395,300 @@
       "default": "asio",
       "description": "Output transport. aes67 sends RTP/L24; layout and downmix stay in the renderer."
     },
-    "wasapi": {
+    "wasapi": {},
+    "aoip": {},
+    "aes67": {},
+    "unifiedSlotProfile": {
+      "enum": ["standard", "dtsxHtCompact"],
+      "default": "standard",
+      "description": "Unified input storage. DTS:X HT compact requires the active DTS:X for Home Theater endpoint and a compatible Croksor build."
+    },
+    "unifiedPrimaryPolicy": {
+      "enum": ["legacy", "objectCount"],
+      "default": "legacy",
+      "description": "Unified input primary election. Object count uses existing receiver observations in the Zig control loop."
+    },
+    "sourcePolicy": {
+      "enum": [
+        "fixed",
+        "active",
+        "unified"
+      ],
+      "default": "fixed",
+      "description": "AoIP active follows live-render selection; fixed uses sourceStream; unified sends the combined spatial and PCM renderer to the selected backend."
+    },
+    "pcmCapture": {
       "type": [
         "object",
         "null"
       ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "captureDll": {},
+        "ingressDll": {},
+        "inputEndpointId": {},
+        "sourcePid": {},
+        "routeToOutput": {
+          "type": "boolean",
+          "default": false
+        },
+        "browserIdentity": {
+          "$ref": "#/properties/browserIdentity",
+          "description": "Legacy placement. New profiles use the top-level browserIdentity module."
+        }
+      },
+      "description": "Independent ordinary PCM capture with one admitted PCM stream; unified mode can mix it with spatial input.",
+      "if": {
+        "$ref": "#/$defs/enabled"
+      },
+      "then": {
+        "required": [
+          "captureDll",
+          "ingressDll"
+        ],
+        "properties": {
+          "captureDll": {
+            "type": "string"
+          },
+          "ingressDll": {
+            "type": "string"
+          },
+          "inputEndpointId": {
+            "type": "string",
+            "description": "Independent capture endpoint. Unified input follows the FSA session endpoint, so saved profiles may omit this field."
+          },
+          "sourcePid": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "routeToOutput": {
+            "const": false
+          },
+          "browserIdentity": {
+            "not": {
+              "$ref": "#/$defs/enabled"
+            }
+          }
+        }
+      }
+    },
+    "mediaFoundation": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "lsac": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "filterFile": {},
+        "virtualBass": {},
+        "loudness": {},
+        "gain": {},
+        "limiter": {}
+      },
+      "additionalProperties": false,
+      "if": {
+        "$ref": "#/$defs/enabled"
+      },
+      "then": {
+        "properties": {
+          "filterFile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "virtualBass": { "$ref": "#/properties/notebookVirtualBass" },
+          "loudness": { "$ref": "#/properties/outputProcessing/properties/loudness" },
+          "gain": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 16
+          },
+          "limiter": {
+            "anyOf": [
+              {
+                "$ref": "#/properties/outputProcessing/properties/limiter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "wasapiUpmix": {
+      "description": "Joint upmix for ordinary PCM in a unified ROAR OLR 7.1.4 pipeline, regardless of output backend.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dllPath": {},
+        "cpuFallbackDll": {},
+        "modelPath": {},
+        "freeSurroundDll": {}
+      },
+      "additionalProperties": false,
+      "if": {
+        "$ref": "#/$defs/enabled"
+      },
+      "then": {
+        "properties": {
+          "dllPath": {
+            "type": "string"
+          },
+          "cpuFallbackDll": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modelPath": {
+            "type": "string"
+          },
+          "freeSurroundDll": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dllPath",
+          "modelPath",
+          "freeSurroundDll"
+        ]
+      }
+    },
+    "browserIdentity": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "nodeExe": {},
+        "agentScript": {},
+        "backendExe": {},
+        "identityFile": {},
+        "extensionId": {},
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "devtoolsUrl": {},
+        "metadataPort": {},
+        "leaseMs": {},
+        "sourceTabId": {},
+        "devtoolsActivePortFile": {}
+      },
+      "if": {
+        "$ref": "#/$defs/enabled"
+      },
+      "then": {
+        "required": [
+          "nodeExe",
+          "agentScript",
+          "backendExe",
+          "identityFile",
+          "extensionId"
+        ],
+        "properties": {
+          "nodeExe": {
+            "type": "string"
+          },
+          "agentScript": {
+            "type": "string"
+          },
+          "backendExe": {
+            "type": "string"
+          },
+          "identityFile": {
+            "type": "string"
+          },
+          "extensionId": {
+            "type": "string"
+          },
+          "devtoolsUrl": {
+            "type": "string",
+            "default": "http://127.0.0.1:9229"
+          },
+          "metadataPort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 8784
+          },
+          "leaseMs": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 5000,
+            "default": 500
+          },
+          "sourceTabId": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 0
+          },
+          "devtoolsActivePortFile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$comment": "Only the selected output and enabled modules validate their draft payloads. Module switches, recognized keys and route conflicts remain strict.",
+  "$defs": {
+    "enabled": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": { "enabled": { "const": true } }
+    },
+    "asioDll": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 1024,
+      "description": "Absolute path; runtime additionally validates Windows path syntax and NUL exclusion."
+    },
+    "driver": {
+      "type": "string",
+      "pattern": "^(asio:.*)?$",
+      "maxLength": 4095
+    },
+    "wasapi": {
+      "type": "object",
       "additionalProperties": false,
       "required": [
         "dllPath",
@@ -451,10 +718,7 @@
       "description": "Explicit 48 kHz stereo render endpoint. periodFrames controls exclusive mode."
     },
     "aoip": {
-      "type": [
-        "object",
-        "null"
-      ],
+      "type": "object",
       "additionalProperties": false,
       "properties": {
         "interfaceIp": {
@@ -508,10 +772,7 @@
       ]
     },
     "aes67": {
-      "type": [
-        "object",
-        "null"
-      ],
+      "type": "object",
       "additionalProperties": false,
       "properties": {
         "name": {
@@ -545,7 +806,8 @@
           "minimum": 1024,
           "maximum": 65534,
           "default": 5004,
-          "description": "Even base RTP port. Multicast flows share it and differ by group; unicast flow k uses base + 2k."
+          "multipleOf": 2,
+          "description": "Even session RTP port. Multicast flows share it by default. Automatically derived unicast flows use even port steps."
         },
         "groupBase": {
           "type": "string",
@@ -594,14 +856,17 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
-          "description": "Optional explicit flows. Omitted: groupBase derives the plan (multicast: base + k on port 5004; unicast: base + 2k on one destination). Present: 1-8 flows with contiguous channelOffset covering the layout exactly, one unique destination each (two multicast flows may never share a group), 1-8 channels per flow (16ch = 2 x 8ch), and even ports in 1024-65534.",
+          "description": "Optional explicit flows. Without flows, groupBase selects balanced channel groups on basePort (default 5004) for multicast or basePort + 2k for unicast. Explicit rows cover the layout with contiguous offsets and unique destinations, with 1-8 channels per flow (16ch = 2 x 8ch at 1 ms).",
+          "allOf": [
+            { "prefixItems": [{ "required": ["destIp"], "properties": { "destIp": { "minLength": 1 } } }] }
+          ],
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["destIp", "channels"],
+            "required": ["channels"],
             "properties": {
-              "destIp": {"type": "string", "description": "IPv4 destination of this flow: a unicast address or a multicast group. Required."},
-              "port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 5004, "description": "UDP port of this flow. 0 selects the session basePort. Multicast flows normally share basePort and differ by group; explicit rows may name another even port."},
+              "destIp": {"type": "string", "description": "The first row requires an IPv4 destination. Omitted or empty later destinations use first multicast group + k or the same unicast host."},
+              "port": {"type": "integer", "anyOf": [{"const": 0}, {"minimum": 1024, "maximum": 65534, "multipleOf": 2}], "description": "Zero inherits basePort. Omission also inherits basePort except on automatic unicast rows, which use the first effective port + 2k."},
               "channels": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Wire channels in this flow, 1–8; the 1440-byte payload budget can lower the maximum. 16-channel layouts split as 2 x 8."},
               "channelOffset": {"type": "integer", "minimum": 0, "maximum": 15, "description": "First wire channel of this flow in the session-wide interleaved input (flow0=0, flow1=8 for 16ch)."},
               "payloadType": {"type": "integer", "minimum": 96, "maximum": 127, "description": "Omitted inherits the session-level payloadType."},
@@ -617,325 +882,11 @@
           "items": {"type": "integer", "minimum": 0, "maximum": 15}
         }
       },
-      "description": "AES67 RTP output. The media rate is fixed at 48 kHz; channel count, order and labels come from outputLayout. Use ptimeUs and pacing to match the network and the receiver; TTL 32 and the per-session SSRC are fixed by the protocol."
-    },
-    "unifiedSlotProfile": {
-      "enum": ["standard", "dtsxHtCompact"],
-      "default": "standard",
-      "description": "Unified input storage. DTS:X HT compact requires the active DTS:X for Home Theater endpoint and a compatible Croksor build."
-    },
-    "unifiedPrimaryPolicy": {
-      "enum": ["legacy", "objectCount"],
-      "default": "legacy",
-      "description": "Unified input primary election. Object count uses existing receiver observations in the Zig control loop."
-    },
-    "sourcePolicy": {
-      "enum": [
-        "fixed",
-        "active",
-        "unified"
+      "anyOf": [
+        { "required": ["flows"] },
+        { "required": ["groupBase"], "properties": { "groupBase": { "minLength": 1 } } }
       ],
-      "default": "fixed",
-      "description": "AoIP active follows live-render selection; fixed uses sourceStream; unified sends the combined spatial and PCM renderer to the selected backend."
-    },
-    "pcmCapture": {
-      "type": [
-        "object",
-        "null"
-      ],
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": false
-        },
-        "captureDll": {
-          "type": "string"
-        },
-        "ingressDll": {
-          "type": "string"
-        },
-        "inputEndpointId": {
-          "type": "string",
-          "description": "Independent capture endpoint. Unified input follows the FSA session endpoint, so saved profiles may omit this field."
-        },
-        "sourcePid": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 4294967295,
-          "default": 0
-        },
-        "routeToOutput": {
-          "type": "boolean",
-          "default": false
-        },
-        "browserIdentity": {
-          "$ref": "#/properties/browserIdentity",
-          "description": "Legacy placement. New profiles use the top-level browserIdentity module."
-        }
-      },
-      "description": "Independent ordinary PCM capture with one admitted PCM stream; unified mode can mix it with spatial input.",
-      "if": {
-        "type": "object",
-        "required": [
-          "enabled"
-        ],
-        "properties": {
-          "enabled": {
-            "const": true
-          }
-        }
-      },
-      "then": {
-        "required": [
-          "captureDll",
-          "ingressDll"
-        ]
-      }
-    },
-    "mediaFoundation": {
-      "type": [
-        "object",
-        "null"
-      ],
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    "lsac": {
-      "type": [
-        "object",
-        "null"
-      ],
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "filterFile": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "virtualBass": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean",
-              "default": false
-            },
-            "amount": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 0.5,
-              "default": 0.18
-            },
-            "highpassHz": {
-              "oneOf": [
-                {
-                  "const": 0
-                },
-                {
-                  "type": "number",
-                  "minimum": 80,
-                  "maximum": 180
-                }
-              ],
-              "default": 130,
-              "description": "0 disables only dry-path protection; harmonic synthesis remains enabled."
-            }
-          },
-          "description": "Experimental subband harmonic synthesis before notebook spatial FIR. Requires notebookFilterFile; independent bypass, no bass EQ boost."
-        },
-        "loudness": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": false,
-          "required": [
-            "referenceSplDb",
-            "levels"
-          ],
-          "properties": {
-            "referenceSplDb": {
-              "type": "number",
-              "minimum": 20,
-              "maximum": 100
-            },
-            "levels": {
-              "type": "array",
-              "minItems": 2,
-              "maxItems": 16,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "splDb",
-                  "lowDb",
-                  "highDb"
-                ],
-                "properties": {
-                  "splDb": {
-                    "type": "number",
-                    "minimum": 20,
-                    "maximum": 100
-                  },
-                  "lowDb": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 4
-                  },
-                  "highDb": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 1
-                  }
-                }
-              }
-            }
-          }
-        },
-        "gain": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "minimum": 0,
-          "maximum": 16
-        },
-        "limiter": {
-          "anyOf": [
-            {
-              "$ref": "#/properties/outputProcessing/properties/limiter"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "wasapiUpmix": {
-      "description": "Joint upmix for ordinary PCM in a unified ROAR OLR 7.1.4 pipeline, regardless of output backend.",
-      "type": [
-        "object",
-        "null"
-      ],
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "dllPath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "cpuFallbackDll": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "modelPath": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "freeSurroundDll": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "browserIdentity": {
-      "type": [
-        "object",
-        "null"
-      ],
-      "additionalProperties": false,
-      "properties": {
-        "nodeExe": {
-          "type": "string"
-        },
-        "agentScript": {
-          "type": "string"
-        },
-        "backendExe": {
-          "type": "string"
-        },
-        "identityFile": {
-          "type": "string"
-        },
-        "extensionId": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean",
-          "default": false
-        },
-        "devtoolsUrl": {
-          "type": "string",
-          "default": "http://127.0.0.1:9229"
-        },
-        "metadataPort": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535,
-          "default": 8784
-        },
-        "leaseMs": {
-          "type": "integer",
-          "minimum": 100,
-          "maximum": 5000,
-          "default": 500
-        },
-        "sourceTabId": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 4294967295,
-          "default": 0
-        },
-        "devtoolsActivePortFile": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "if": {
-        "type": "object",
-        "required": [
-          "enabled"
-        ],
-        "properties": {
-          "enabled": {
-            "const": true
-          }
-        }
-      },
-      "then": {
-        "required": [
-          "nodeExe",
-          "agentScript",
-          "backendExe",
-          "identityFile",
-          "extensionId"
-        ]
-      }
+      "description": "AES67 RTP output at 48 kHz. Channel count, order and labels come from outputLayout. Use ptimeUs and pacing to match the receiver."
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -944,6 +895,34 @@
     "bridgeDll"
   ],
   "allOf": [
+    {
+      "if": { "required": ["lsac"], "properties": { "lsac": { "type": "object" } } },
+      "then": {
+        "properties": {
+          "notebookFilterFile": { "type": "null" },
+          "notebookVirtualBass": { "type": "null" },
+          "outputProcessing": { "properties": { "loudness": { "type": "null" } } }
+        }
+      }
+    },
+    {
+      "if": { "required": ["browserIdentity"], "properties": { "browserIdentity": { "type": "object" } } },
+      "then": { "properties": { "pcmCapture": { "properties": { "browserIdentity": { "type": "null" } } } } }
+    },
+    {
+      "if": { "required": ["browserIdentity"], "properties": { "browserIdentity": { "$ref": "#/$defs/enabled" } } },
+      "then": { "required": ["pcmCapture"], "properties": { "pcmCapture": { "$ref": "#/$defs/enabled" } } }
+    },
+    {
+      "if": { "required": ["wasapiUpmix"], "properties": { "wasapiUpmix": { "$ref": "#/$defs/enabled" } } },
+      "then": {
+        "required": ["sourcePolicy", "pcmCapture"],
+        "properties": {
+          "sourcePolicy": { "const": "unified" },
+          "pcmCapture": { "$ref": "#/$defs/enabled" }
+        }
+      }
+    },
     {
       "if": {
         "anyOf": [
@@ -984,6 +963,7 @@
           "aoip"
         ],
         "properties": {
+          "aoip": { "$ref": "#/$defs/aoip" },
           "sampleRate": {
             "const": 48000
           }
@@ -1006,9 +986,7 @@
             "outputLayout"
           ],
           "properties": {
-            "aes67": {
-              "type": "object"
-            },
+            "aes67": { "$ref": "#/$defs/aes67" },
             "sourcePolicy": { "enum": ["fixed", "unified"] },
             "sampleRate": {
               "const": 48000
@@ -1032,9 +1010,7 @@
             "outputLayout"
           ],
           "properties": {
-            "wasapi": {
-              "type": "object"
-            },
+            "wasapi": { "$ref": "#/$defs/wasapi" },
             "outputLayout": {
               "enum": [
                 "7.1.4",
@@ -1068,10 +1044,15 @@
             "driver"
           ],
           "properties": {
+            "clockSync": { "type": "boolean", "default": true },
+            "bufferFrames": { "type": "integer", "minimum": 0, "maximum": 65536, "default": 0 },
+            "prebufferFrames": { "type": "integer", "minimum": 0, "maximum": 48000, "default": 0 },
             "asioDll": {
+              "$ref": "#/$defs/asioDll",
               "minLength": 1
             },
             "driver": {
+              "$ref": "#/$defs/driver",
               "pattern": "^asio:"
             }
           }

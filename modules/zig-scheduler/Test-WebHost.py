@@ -72,7 +72,15 @@ def main():
                 page_code, page, _ = request('GET', '/')
                 assert page_code == 200 and b'configuration.html' in page
                 assert request('GET', '/configuration.html')[0] == 200
-                for path in ['/../fsa.ini', '/%2e%2e/fsa.ini', '/api/backend/status',
+                for asset in ('configuration.js', 'configuration-model.js', 'configuration-aes67.js',
+                              'configuration-aes67-fields.js'):
+                    code, js, response_headers = request('GET', '/' + asset + '?v=1')
+                    assert code == 200 and js, asset
+                    assert response_headers['Content-Type'].split(';', 1)[0] == 'text/javascript', asset
+                checks.append('configuration-es-modules-with-js-mime')
+                for suffix in ['?navigation=off', '?navigation=legacy', '?replay=wwise-minute']:
+                    assert request('GET', '/' + suffix)[:2] == (200, page)
+                for path in ['/../fsa.ini?navigation=off', '/../fsa.ini', '/%2e%2e/fsa.ini', '/api/backend/status',
                              '/api/web/config/anything', '/api/web/config/playback?path=x']:
                     assert request('GET', path)[0] >= 400, path
                 checks.append('static-page-and-path-allowlist')
@@ -113,6 +121,7 @@ def main():
                 assert paths['wasapiUpmix']['cpuFallbackDll'] is None
                 assert not initial['exists'] and not (home / 'playback.json').exists()
                 config = initial['config']
+                assert 'aes67' not in config
                 config['driver'] = 'asio:{00000000-0000-0000-0000-000000000000}'
                 payload = json.dumps({'revision': initial['revision'], 'config': config})
                 assert request('PUT', '/api/web/config/playback', payload, {'Content-Type': 'application/json'})[0] == 403
@@ -204,7 +213,61 @@ def main():
                 assert request('PUT','/api/web/config/playback',
                     json.dumps({'revision':current['revision'],'config':selected}),headers)[0]==400
                 checks.append('seven-output-layouts-roundtrip-and-reserved-6dof-rejection')
+                # Compare the persisted editor document with native validation.
+                # Neither activation nor a transport DLL is needed for this contract.
+                def roundtrip(candidate, expect=200):
+                    url = '/api/web/config/playback'
+                    prior = get(url)
+                    payload = json.dumps({'revision': prior['revision'], 'config': candidate})
+                    code, data, _ = request('PUT', url, payload, headers)
+                    assert code == expect, (candidate, code, data)
+                    if expect != 200:
+                        assert get(url)['revision'] == prior['revision']
+                        return
+                    assert json.loads(data)['config'] == candidate
+                    assert json.loads(data)['raw'] == saved_path.read_bytes().decode('utf-8')
+                    assert json.loads(saved_path.read_text(encoding='utf-8')) == candidate
+                    validated = subprocess.run(
+                        [str(Path(args.host).resolve()), 'validate-playback', '--playback-config', str(saved_path)],
+                        check=True, capture_output=True, timeout=5)
+                    return json.loads(validated.stdout)['playback']
+
+                draft = {'flows': [{'destIp': '', 'port': 'incomplete', 'future': True}]}
+                asio = {**config, 'outputBackend': 'asio', 'aes67': draft, 'aoip': {'mac': 'unfinished'}}
+                active = roundtrip(asio)
+                assert active.get('aes67') is None and active.get('aoip') is None
+                roundtrip({**asio, 'outputBackend': 'aes67'}, 400)
+                roundtrip({**asio, 'outputBackend': 'aoip'}, 400)
+                checks.append('inactive-output-drafts-preserved-and-active-output-validated')
+                aes = json.loads((root / 'modules/zig-scheduler/playback.aes67.example.json').read_text(encoding='utf-8'))
+                network = aes['aes67']
+                first, second = network['flows']
+                for flow in (first, second):
+                    flow.pop('srcInterfaceIp', None)
+                first['port'] = 6000
+                second.pop('destIp')
+                second.pop('port')
+                network['basePort'] = 5004
+                roundtrip(aes)
+                network['srcInterfaceIp'] = '192.0.2.2'
+                first['destIp'] = '239.69.0.1'
+                second['port'] = 0
+                roundtrip(aes)
+                second['destIp'] = '239.69.0.2'
+                first['port'] = 0
+                roundtrip(aes)
+                second['port'] = 5003
+                roundtrip(aes, 400)
+                assert not (home / 'runtime.json').exists()
+                checks.append('automatic-flow-address-port-and-interface-remain-inherited')
+
                 backend_config = get('/api/web/config/backend')
+                for invalid in ({}, {'version': 1, 'fullTiming': True},
+                                {'version': 1, 'fullTiming': 'true', 'spatialFormat': 'WindowsSonic'}):
+                    body = json.dumps({'revision': backend_config['revision'], 'config': invalid})
+                    assert request('PUT', '/api/web/config/backend', body, headers)[0] == 400
+                    assert get('/api/web/config/backend')['revision'] == backend_config['revision']
+                checks.append('backend-rejects-incomplete-or-wrongly-typed-config')
                 body = json.dumps({'revision': backend_config['revision'], 'config':
                                    {'version': 1, 'spatialFormat': 'DTSXForHomeTheater', 'fullTiming': True}})
                 code, body, _ = request('PUT', '/api/web/config/backend', body, headers)
@@ -214,6 +277,28 @@ def main():
                 listing = get('/api/web/drivers')
                 assert isinstance(listing['drivers'], list)
                 checks.append('registry-only-driver-enumeration')
+                # A dynamic JSON object would otherwise lose the first member
+                # before either the editor or the active schema could reject it.
+                path = '/api/web/config/playback'
+                # A JSON number may be valid in an unselected output and still
+                # round in a browser. Expose it exactly for lossless editing.
+                precise = json.dumps({**config, 'outputBackend': 'asio',
+                                      'aes67': {'future': 9007199254740993}}, indent=2)
+                saved_path.write_bytes(precise.encode())
+                original = get(path)
+                assert original['raw'] == precise and original['validationError'] is None
+                assert original['config']['aes67']['future'] == 9007199254740993
+                duplicate = r'{"driver":"asio:old","aes67":{"flows":[{"port":0,"p\u006frt":5004}]}}'
+                envelope = '{"revision":' + json.dumps(original['revision']) + ',"config":' + duplicate + '}'
+                code, response, _ = request('PUT', path, envelope, headers)
+                assert code == 400 and json.loads(response)['error'] == 'DuplicateField', response
+                assert get(path)['revision'] == original['revision']
+                saved_path.write_text(duplicate, encoding='utf-8')
+                repair = get(path)
+                assert repair['validationError'] == 'DuplicateField'
+                assert repair['raw'] == duplicate and repair['config'] is None
+                assert saved_path.read_text(encoding='utf-8') == duplicate
+                checks.append('duplicate-keys-rejected-and-original-text-preserved')
                 saved_path.write_text('{broken', encoding='utf-8')
                 broken = get('/api/web/config/playback')
                 assert broken['raw'] == '{broken' and broken['config'] is None

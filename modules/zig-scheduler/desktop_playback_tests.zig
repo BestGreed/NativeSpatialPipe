@@ -355,3 +355,161 @@ test "AES67 requires the fixed 48 kHz renderer rate" {
     value.sampleRate = 48000;
     try value.validate();
 }
+
+test "runtime projection leaves malformed inactive drafts intact in the source" {
+    const playback = @import("desktop_playback.zig");
+    const a = std.testing.allocator;
+    const text =
+        \\{"bridgeDll":"C:/b","asioDll":"C:/a","driver":"asio:test","sampleRate":96000,
+        \\ "aoip":{"interfaceIp":"192.0.2.10","mac":"xx"},"wasapi":true,
+        \\ "aes67":{"flows":[{"port":"oops"}],"futureKey":true}}
+    ;
+    var doc = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer doc.deinit();
+    var runtime = try playback.parseValue(a, doc.value);
+    defer runtime.deinit();
+    try std.testing.expect(runtime.value.aoip == null and runtime.value.aes67 == null and runtime.value.wasapi == null);
+    try std.testing.expectEqual(@as(f64, 96000), runtime.value.sampleRate);
+    try std.testing.expect(doc.value.object.get("aes67").?.object.contains("futureKey"));
+    try doc.value.object.put("outputBackend", .{ .string = "aoip" });
+    try std.testing.expectError(error.InvalidAoipConfig, playback.parseValue(a, doc.value));
+    try doc.value.object.put("outputBackend", .{ .string = "aes67" });
+    try std.testing.expectError(error.UnexpectedToken, playback.parseValue(a, doc.value));
+    try doc.value.object.put("outputBackend", .{ .string = "wasapi" });
+    try std.testing.expectError(error.UnexpectedToken, playback.parseValue(a, doc.value));
+    try std.testing.expectEqualStrings("asio:test", runtime.value.driver);
+}
+
+test "backend selection ignores non-ASIO driver fields but keeps shared fields strict" {
+    const playback = @import("desktop_playback.zig");
+    const a = std.testing.allocator;
+    const base =
+        \\{"bridgeDll":"C:/b","asioDll":false,"driver":123,"aoip":{"mac":"xx"},
+        \\ "aes67":{"groupBase":"192.0.2.20"},"outputBackend":"aes67"
+    ;
+    var active = try playback.parse(a, "\xef\xbb\xbf" ++ base ++ "}");
+    defer active.deinit();
+    try std.testing.expect(active.value.driver.len == 0 and active.value.asioDll.len == 0);
+    try std.testing.expectError(error.UnknownField, playback.parse(a, base ++ ",\"future\":1}"));
+    try std.testing.expectError(error.DuplicateField, playback.parse(a, base ++ ",\"bridgeDll\":\"C:/c\"}"));
+    try std.testing.expectError(error.DuplicateField, playback.parse(a, base ++ ",\"recording\":{\"pcm\":true,\"pcm\":false}}"));
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, base ++ ",\"master\":\"1\"}"));
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, base ++ ",\"renderer\":[114,111,97,114]}"));
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, base ++ ",\"sourceStream\":\"0\"}"));
+    try std.testing.expectError(error.InvalidNumber, playback.parse(a, base ++ ",\"sourceStream\":1.5}"));
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, "{\"driver\":false}"));
+    try std.testing.expectError(error.UnexpectedToken, playback.parse(a, "{\"outputBackend\":[]}"));
+}
+
+test "AoIP and media selectors independently validate only the requested fields" {
+    const playback = @import("desktop_playback.zig");
+    const a = std.testing.allocator;
+    const text = "\xef\xbb\xbf" ++
+        \\{"outputBackend":"asio","driver":0,"aoip":{"mac":"bad"},"aes67":false,"mediaFoundation":{"enabled":true}}
+    ;
+    try std.testing.expect(!try playback.wantsAoip(a, text));
+    try std.testing.expect(try playback.mediaEnabled(a, text));
+    try std.testing.expect(try playback.wantsAoip(a, "{\"outputBackend\":\"aoip\",\"mediaFoundation\":1}"));
+    try std.testing.expect(!try playback.wantsAoip(a, "{\"driver\":123}"));
+    try std.testing.expect(!try playback.mediaEnabled(a, "{\"outputBackend\":false}"));
+    try std.testing.expect(!try playback.mediaEnabled(a, "{\"mediaFoundation\":null}"));
+    try std.testing.expectError(error.UnknownField, playback.mediaEnabled(a, "{\"mediaFoundation\":{\"typo\":1}}"));
+    try std.testing.expectError(error.DuplicateField, playback.mediaEnabled(a, "{\"mediaFoundation\":{\"enabled\":false,\"enabled\":true}}"));
+    try std.testing.expectError(error.UnexpectedToken, playback.mediaEnabled(a, "{\"mediaFoundation\":{\"enabled\":\"true\"}}"));
+    try std.testing.expectError(error.SyntaxError, playback.mediaEnabled(a, "{\"aoip\":[1,]}"));
+    try std.testing.expectError(error.SyntaxError, playback.wantsAoip(a, "{}{}"));
+}
+
+test "inactive WASAPI endpoint cannot reject PCM capture on ASIO" {
+    var config = valid();
+    config.wasapi = wasapi().wasapi;
+    config.pcmCapture = .{ .enabled = true, .captureDll = "C:/capture", .ingressDll = "C:/ingress", .inputEndpointId = config.wasapi.?.endpointId };
+    try config.validateRuntime();
+}
+
+const asioPrefix =
+    \\{"bridgeDll":"C:/b","asioDll":"C:/a","driver":"asio:test",
+;
+
+test "ASIO timing is local to ASIO and never masks common or native AoIP values" {
+    const parse = @import("desktop_playback.zig").parse;
+    const a = std.testing.allocator;
+    const aoip =
+        \\{"outputBackend":"aoip","bridgeDll":"C:/b","clockSync":1,"bufferFrames":"bad","prebufferFrames":null,
+        \\ "aoip":{"interfaceIp":"192.0.2.20","mac":"f0d7afd04b1d","prebufferFrames":
+    ;
+    var parsed = try parse(a, aoip ++ "800}}");
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.clockSync and parsed.value.prebufferFrames == 0 and parsed.value.bufferFrames == 0);
+    try std.testing.expectEqual(@as(u32, 800), parsed.value.aoip.?.prebufferFrames);
+    try std.testing.expectError(error.InvalidAoipConfig, parse(a, aoip ++ "5000}}"));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, aoip ++ "800},\"drainTimeoutMs\":\"1\"}"));
+    try std.testing.expectError(error.AoipRequires48000, parse(a, aoip ++ "800},\"sampleRate\":96000}"));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, asioPrefix ++ "\"clockSync\":1}"));
+    try std.testing.expectError(error.InvalidDesktopPlayback, parse(a, asioPrefix ++ "\"bufferFrames\":65537}"));
+    try std.testing.expectError(error.InvalidDesktopPlayback, parse(a, asioPrefix ++ "\"prebufferFrames\":48001}"));
+}
+
+test "disabled modules retain presence and controls but ignore their own draft payload" {
+    const parse = @import("desktop_playback.zig").parse;
+    const a = std.testing.allocator;
+    const text = asioPrefix ++
+        \\"lsac":{"filterFile":42,"gain":"draft","enabled":false},
+        \\"wasapiUpmix":{"modelPath":true}, "pcmCapture":{"sourcePid":"bad",
+        \\ "browserIdentity":{"leaseMs":false},"routeToOutput":false,"enabled":false}}
+    ;
+    var parsed = try parse(a, text);
+    defer parsed.deinit();
+    const config = parsed.value;
+    try std.testing.expect(!config.lsac.?.enabled and config.lsac.?.gain == null and config.lsac.?.filterFile == null);
+    try std.testing.expect(!config.wasapiUpmix.?.enabled and config.wasapiUpmix.?.modelPath == null);
+    try std.testing.expect(!config.pcmCapture.?.enabled and config.pcmCapture.?.sourcePid == 0);
+    try std.testing.expect(!config.browserBinding().?.enabled and config.browserBinding().?.leaseMs == 500);
+    var active = try parse(a, asioPrefix ++
+        \\"sourcePolicy":"unified","pcmCapture":{"captureDll":"C:/c","ingressDll":"C:/i",
+        \\ "browserIdentity":{"enabled":false,"nodeExe":42},"enabled":true}}
+    );
+    defer active.deinit();
+    try std.testing.expect(active.value.pcmCapture.?.enabled and !active.value.browserBinding().?.enabled);
+}
+
+test "disabled module projection never hides bad switches, active payload or conflicts" {
+    const parse = @import("desktop_playback.zig").parse;
+    const a = std.testing.allocator;
+    inline for (.{ "pcmCapture", "lsac", "wasapiUpmix", "browserIdentity" }, .{ "captureDll", "filterFile", "dllPath", "nodeExe" }) |module, field| {
+        const key = asioPrefix ++ "\"" ++ module ++ "\":";
+        try std.testing.expectError(error.UnexpectedToken, parse(a, key ++ "false}"));
+        try std.testing.expectError(error.UnexpectedToken, parse(a, key ++ "{\"enabled\":\"false\"}}"));
+        try std.testing.expectError(error.UnknownField, parse(a, key ++ "{\"enabld\":true}}"));
+        try std.testing.expectError(error.UnknownField, parse(a, key ++ "{\"enabled\":false,\"unknown\":true}}"));
+        try std.testing.expectError(error.DuplicateField, parse(a, key ++ "{\"enabled\":false,\"enabled\":true}}"));
+        try std.testing.expectError(error.UnexpectedToken, parse(a, key ++ "{\"" ++ field ++ "\":false,\"enabled\":true}}"));
+    }
+    try std.testing.expectError(error.PcmCaptureDisabled, parse(a, asioPrefix ++ "\"pcmCapture\":{\"routeToOutput\":true}}"));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, asioPrefix ++ "\"pcmCapture\":{\"routeToOutput\":0}}"));
+    try std.testing.expectError(error.BrowserIdentityRequiresPcm, parse(a, asioPrefix ++ "\"pcmCapture\":{\"browserIdentity\":{\"enabled\":true}}}"));
+    try std.testing.expectError(error.ConflictingBrowserIdentityConfig, parse(a, asioPrefix ++ "\"browserIdentity\":{},\"pcmCapture\":{\"browserIdentity\":{}}}"));
+    try std.testing.expectError(error.ConflictingLsacConfig, parse(a, asioPrefix ++ "\"lsac\":{},\"notebookFilterFile\":\"C:/f\"}"));
+}
+
+test "active integer fields accept integral JSON numbers without a double rounding step" {
+    const parse = @import("desktop_playback.zig").parse;
+    const a = std.testing.allocator;
+    var parsed = try parse(a, asioPrefix ++ "\"sourceStream\":0.0,\"bufferFrames\":1e0,\"drainTimeoutMs\":4.294967295e9}");
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 1), parsed.value.bufferFrames);
+    try std.testing.expectEqual(std.math.maxInt(u32), parsed.value.drainTimeoutMs);
+    try std.testing.expectError(error.InvalidNumber, parse(a, asioPrefix ++ "\"sourceStream\":1.00000000000000001}"));
+    try std.testing.expectError(error.Overflow, parse(a, asioPrefix ++ "\"drainTimeoutMs\":4294967296.0}"));
+}
+
+test "ambiguous keys are document errors even inside an opaque draft" {
+    const playback = @import("desktop_playback.zig");
+    const a = std.testing.allocator;
+    const dormant = asioPrefix ++ "\"aes67\":{\"flows\":[{\"port\":0,\"p\\u006frt\":5004}]}}";
+    try std.testing.expectError(error.DuplicateField, playback.parse(a, dormant));
+    try std.testing.expectError(error.DuplicateField, playback.parse(a, asioPrefix ++ "\"lsac\":{\"enabled\":false,\"limiter\":{\"ceiling\":1,\"ceiling\":2}}}"));
+    // A selector does not load or rewrite the document.
+    try std.testing.expect(!try playback.wantsAoip(a, dormant));
+    try std.testing.expect(!try playback.mediaEnabled(a, dormant));
+}

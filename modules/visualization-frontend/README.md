@@ -14,7 +14,17 @@ The playback configuration area of 2026-11-08 shows the core layout and the two-
 
 The independent Zig Web API Host that comes with FSA uses `http://127.0.0.1:8767/` by default, and the tray is opened by the default browser with three consecutive clicks. The "Configuration" on the homepage supports playback/backend JSON forms, renderer, seven layouts, DSP/bypass, device wiring displayed by channel name, and two diagnostic recording switches. PCM side-recording and telemetry snapshots are turned off by default. Turning off archiving does not affect real-time telemetry, memory history, and visualization. Device channels start at 1 in the interface and 0 in JSON.
 
-The configuration is read by `/api/web/`, verified and saved according to revision. The browser does not save the master copy; the playback settings take effect the next time the session is started, and the backend default value requires a backend restart. Web does not control FSA, Hook, EDID or playback. Layout switching migrates calibration/wiring by channel name, ROAR 6DoF slots are not selectable. See [Web Contract](../../docs/archive/decisions/web-configuration-host-20261023.md), [Layout](../../docs/archive/core/output-layout-presets-20261023.md), [Sidenote](../../docs/archive/core/recording-isolation-20261024.md).
+The web host checks the file revision on save. `configuration.js` owns the
+page and pending requests. `configuration-model.js` holds output drafts.
+`configuration-aes67.js` computes the flow preview and
+`configuration-aes67-fields.js` renders the controls. Blank fields remain
+automatic after saving. See the [sender guide](../../docs/aes67-output.md).
+
+Use FSA for session control. Restart FSA after switching outputs or changing
+resident AoIP settings. Other playback settings apply at the next session.
+Restart the backend service to load new backend defaults. Layout changes
+match calibration and wiring by speaker name. The ROAR 6DoF slot remains
+unavailable. See the [configuration guide](../../docs/scheduler.md).
 
 `8765` of `serve.py` below is an independent preview entrance, which does not start configuration API, capture or ASIO; do not let the preview service occupy `8767` when FSA Web Host is running. The original simulation, playback and sonar/sound spectrum entries are maintained.
 

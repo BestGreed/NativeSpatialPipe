@@ -38,7 +38,5 @@ fn desired(args: []const []const u8) !bool {
     const path = u.option(args, "--playback-config") orelse return false;
     const bytes = try u.read(path);
     defer u.a.free(bytes);
-    var parsed = try profile.parse(u.a, bytes);
-    defer parsed.deinit();
-    return if (parsed.value.mediaFoundation) |mft| mft.enabled else false;
+    return profile.mediaEnabled(u.a, bytes);
 }

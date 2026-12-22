@@ -92,6 +92,23 @@ fn config_base() -> ConfigV1 {
         ..ConfigV1::default()
     }
 }
+
+#[test]
+fn startup_cancel_abi_before_network_open() {
+    unsafe extern "C" fn cancel(context: *mut c_void) -> i32 {
+        unsafe { *context.cast::<u32>() += 1 };
+        1
+    }
+    let handle = Handle::new();
+    assert_eq!(handle.configure(&config_base()), 0);
+    let mut checks = 0u32;
+    let context = ptr::from_mut(&mut checks).cast();
+    assert_eq!(unsafe { nsp_aes67_start_cancellable(handle.0, None, context) }, session::INVALID);
+    assert_eq!(unsafe { nsp_aes67_start_cancellable(handle.0, Some(cancel), context) }, session::CANCELLED);
+    assert_eq!(checks, 1);
+    assert!(handle.poll().is_none());
+}
+
 fn ptp_ports(
     config: &mut ConfigV1,
     event: u16,
@@ -953,6 +970,7 @@ fn windows_product_dll_exports_and_loads() {
         for name in [
             c"nsp_aes67_configure",
             c"nsp_aes67_start",
+            c"nsp_aes67_start_cancellable",
             c"nsp_aes67_stop",
             c"nsp_aes67_poll_lifecycle_event",
             c"nsp_aes67_counters",

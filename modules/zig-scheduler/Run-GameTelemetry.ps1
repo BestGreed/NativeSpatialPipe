@@ -64,20 +64,31 @@ try {
   $arguments+=' --active-spatial-format '+$SpatialFormat
   $arguments+=' --ready-event '+$ReadyEvent
   if($FullTiming){$arguments+=' --full-timing'}
+  $aes67Startup=$false
   if($PlaybackConfig){
    if(-not [IO.Path]::IsPathRooted($PlaybackConfig) -or $PlaybackConfig.Contains('"')){throw 'Invalid playback config path'}
    $arguments+=' --playback-config "'+$PlaybackConfig+'"'
    $outputProfile=Get-Content -LiteralPath $PlaybackConfig -Raw | ConvertFrom-Json
+   $aes67Startup=$outputProfile.outputBackend -eq 'aes67'
    if($outputProfile.outputBackend -eq 'aoip'){$arguments='resident-session '+$arguments.Substring(5)}
   }
   $hostExecutable=$SchedulerExecutable
+ if($aes67Startup){
+  # Windows Stopwatch and the host both use QPC. Include process creation
+  # in the AES67 ready budget and pass the absolute deadline only once.
+  $startupDeadline=[Diagnostics.Stopwatch]::GetTimestamp()+50*[Diagnostics.Stopwatch]::Frequency
+  $arguments+=' --startup-deadline-qpc '+$startupDeadline
+ }
  $hook=Start-Process -FilePath $hostExecutable -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput "$out/host-stdout.txt" -RedirectStandardError "$out/host-stderr.txt"
  $null=$hook.Handle
  $record.hostPid=$hook.Id
- $deadline=[DateTime]::UtcNow.AddSeconds(50)
+ if(-not $aes67Startup){$startupDeadline=[Diagnostics.Stopwatch]::GetTimestamp()+50*[Diagnostics.Stopwatch]::Frequency}
  $ready=$false
- while(-not $hook.HasExited -and -not(Test-Path -LiteralPath $stopFile) -and [DateTime]::UtcNow -lt $deadline){
-  if($readyHandle.WaitOne(100)){$ready=$true;break}
+ while(-not $hook.HasExited -and -not(Test-Path -LiteralPath $stopFile) -and [Diagnostics.Stopwatch]::GetTimestamp() -lt $startupDeadline){
+  if($readyHandle.WaitOne(100)){
+   $ready=(-not $aes67Startup -or [Diagnostics.Stopwatch]::GetTimestamp() -lt $startupDeadline)
+   break
+  }
  }
  if(Test-Path -LiteralPath $stopFile){throw 'Session cancelled during startup'}
  if(-not $ready -or $hook.HasExited){throw 'Observer not ready'}
