@@ -191,9 +191,9 @@
     },
     {
       "path": "docs/aes67-output.md",
-      "sha256": "802780aa7abfd15b9b6a2535c4675989f638a06d96590cf0451d6831f07be07b",
+      "sha256": "1135412ac847f04903005f3144400db333f6906230b301b39abf878aaa0e80d1",
       "origin": "public-maintained",
-      "publicBaseRevision": "9e1a01e44210099e00911b29719cb62bfdb15efd"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a"
     },
     {
       "path": "docs/alpha-dev.md",
@@ -203,9 +203,9 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "44ee40142f31e3acdc0d199a59fd599009f1b981dff9361c45bdc8f8fc8f85f8",
+      "sha256": "4d69614038a3e0f750143d1358779d889805a94e8614250a9b97469eec819a1f",
       "origin": "public-maintained",
-      "publicBaseRevision": "9e1a01e44210099e00911b29719cb62bfdb15efd"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a"
     },
     {
       "path": "docs/archive/README.md",
@@ -323,9 +323,9 @@
     },
     {
       "path": "docs/build.md",
-      "sha256": "955f3e5ce8f6e5ae3ad932e8441586082230c5cc485c2a11f170030ad28dba77",
+      "sha256": "2f04537777432182428c2332b1c5a4a1579e2b964fb692cc2b1a1f17314a02d0",
       "origin": "public-maintained",
-      "publicBaseRevision": "9e1a01e44210099e00911b29719cb62bfdb15efd"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a"
     },
     {
       "path": "docs/capture-compatibility.md",
@@ -371,9 +371,9 @@
     },
     {
       "path": "docs/scheduler.md",
-      "sha256": "8304de62490f35f182f158919f784946fcb0af0e165bc069de1b7ef23620bd47",
+      "sha256": "ff1cfa6599dc0b4ce82b0f5eefc7bd4a9369a366c0a4cd65a40b04ce187f0e00",
       "origin": "public-maintained",
-      "publicBaseRevision": "9e1a01e44210099e00911b29719cb62bfdb15efd"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a"
     },
     {
       "path": "docs/telemetry-visualization.md",
@@ -383,15 +383,15 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "6e568483e705338ca30bbe45251645ddd131fb4bcafb1e846503534e5fa0af6c",
+      "sha256": "e2a39331995afbf3ec12f0eabaf6a34716f44e0c790be0ea7b630c31a1e16738",
       "origin": "public-maintained",
-      "publicBaseRevision": "9e1a01e44210099e00911b29719cb62bfdb15efd"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a"
     },
     {
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
-      "publicBaseRevision": "9e1a01e44210099e00911b29719cb62bfdb15efd",
-      "sha256": "278b9d2df435c05a2d6ac8cac5c574bbdf99263ef9e3427b820184b9305d78d5"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a",
+      "sha256": "dcf2a49da1de8e619425c9388cb02e6fe11a383370f7eddcdc0bf04630619df4"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -4766,9 +4766,9 @@
     },
     {
       "path": "modules/visualization-frontend/README.md",
-      "sha256": "8133b36e4b172d878e6f9c51a8c929e129b3010532e0b61ef0e02efddde2936a",
+      "sha256": "5c1f96fcf13f0d06ef252c6de4f773eec7309c2baf4967b5a60d3caf2734e419",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "e5a0fe99945166fe510a3fe668c49c367bfbac9a"
     },
     {
       "path": "modules/visualization-frontend/app.js",

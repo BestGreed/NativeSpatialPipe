@@ -13,7 +13,13 @@ Run the [product build command](../README.md) from the repository root on Window
 
 Croksor validates and applies the in-tree ROAR patch. Populate the Cargo cache before running the offline builds. The local full build used preinstalled toolchains and a populated cache. The public CI bootstrap prepares the same module layout; see [CI scope](ci.md) for its selected features and validation status.
 
-The build stages the FSA executable in `build/fsa-integration/bin` and the scheduler, receiver, Croksor and web assets in `build/nsp-product`. The build includes `runtime/release/nsp_aes67.dll` under that product directory. Only AES67 sessions load it. Browser identity requires Node.js at runtime when enabled. See the [README](../README.md) for capture compatibility and Node.js configuration.
+The build stages the FSA executable in `build/fsa-integration/bin` and the scheduler, receiver, Croksor and web assets in `build/nsp-product`. The build includes `runtime/release/nsp_aes67.dll` under that product directory. Only AES67 sessions load it.
+
+Keep the scheduler, its web assets and the sender DLL from the same build.
+The scheduler requires `nsp_aes67_start_cancellable` for AES67. Copy the whole
+`web` directory so the configuration page can import both AES67 modules.
+
+Browser identity requires Node.js at runtime when enabled. See the [README](../README.md) for capture compatibility and Node.js configuration.
 
 The product entry point is `tools/Build-Product.ps1`. The retired `tools/Build-Alpha.ps1` is not a current product entry point. The build output still depends on the source
 checkout and prepared dependency directories; it is not a standalone
