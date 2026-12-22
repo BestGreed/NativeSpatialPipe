@@ -71,6 +71,7 @@ adjust your devices and wiring.
 | Node | Settings |
 | --- | --- |
 | Renderer/output | Driver or endpoint, layout and sample rate. Start with the ROAR OLR preset. |
+| [AES67](aes67-output.md) | In a build with AES67, select the sending interface, PTP domain and receiver destinations. Restart the session after saving. |
 | ASIO routing | Match speaker names to physical outputs, starting at 1, and check the routing preview. |
 | AoIP | Sending-interface IPv4, device name, PTP master and receiver subscriptions. Start with the generated identity, TX latency and buffers. |
 | LSAC | Physical endpoint, matched filter and shared/exclusive mode. Start with shared mode and 7.1.4-to-stereo output. |

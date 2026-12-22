@@ -8,8 +8,9 @@ Native spatial capture forwards object PCM and metadata through the Rust
 receiver. Optional MFT decoding provides an additional spatial source.
 Optional PCM capture and upmix feed the product pipeline. Croksor coordinates
 input handoff, rendering, DSP and output. ROAR 1.1 with the NSP patch provides
-OLR. LIRA is a candidate renderer. Output paths include Inferno AoIP,
-the integrated ASIO backend and stereo WASAPI for LSAC.
+OLR. LIRA is a candidate renderer. ASIO, stereo WASAPI for LSAC and
+[AES67](aes67-output.md) run for the playback session. Inferno AoIP uses
+a resident host.
 
 The Python telemetry service and Zig web host run separately from audio
 processing. See the [runtime validation notes](runtime-details.md) and

@@ -19,7 +19,7 @@ Native Spatial Pipe（NSP）捕获空间音频对象及其元数据，与 PCM �
 | 平台 | Windows x64，需要 Windows 空间音频和受支持的音频引擎布局，详见[捕获兼容性](docs/capture-compatibility.md)。 |
 | 输入 | 带元数据的原生空间对象，同时接入 PCM 捕获及可选的立体声上混。 |
 | 渲染 | ROAR 1.1 提供 OLR；LIRA 作为替代渲染器进行评估，OBR 仍为项目目标。 |
-| 输出 | ASIO、Inferno AoIP；实验性 LSAC 通过 WASAPI 提供基于测量的 7.1.4 至立体声输出。 |
+| 输出 | 支持 ASIO 和 Inferno AoIP，开发版新增 [AES67](docs/aes67-output.md)。实验性 LSAC 通过 WASAPI 提供基于测量的 7.1.4 至立体声输出。 |
 | PCM 上混 | Joint 与 FreeSurround，支持 DirectML、OpenVINO 后端及 CPU 回退。 |
 | 媒体 | 可选的 Media Foundation 模块适配 Apple Music 与“电影和电视”。 |
 | 控制与可视化 | FSA 托盘、网页配置、空间对象、声道电平和会话遥测；中英文界面跟随 FSA 启动时确定的语言。 |

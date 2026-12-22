@@ -19,6 +19,7 @@ Production module ownership is under `modules/`. Supporting scripts under
 | `modules/native-receiver` | Rust input transport and source handoff |
 | `modules/croksor` | Input alignment, ROAR rendering, DSP and output delivery |
 | `modules/inferno-windows` | Included AoIP server, network clock and send scheduling |
+| [`modules/aes67`](../modules/aes67/INTERFACE.md) | Session-scoped Rust sender, PTPv2, RTP and SAP/SDP |
 | `modules/audio-backends` | LIRA, ASIO and WASAPI device backends |
 | `modules/lsac-adapter`, `modules/freesurround`, `modules/semantic-separator` | Optional stereo adaptation and upmix components |
 | `modules/pipeline-init`, `tools/capture-profile` | Native endpoint preparation and capture-layout selection |

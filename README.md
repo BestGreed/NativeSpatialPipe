@@ -22,7 +22,7 @@ playback configuration and live visualization.
 | Platform | Windows x64 with Windows spatial audio and a supported audio-engine layout. [Capture compatibility](docs/capture-compatibility.md). |
 | Input | Native spatial objects with metadata, alongside PCM capture and optional stereo upmix. |
 | Rendering | ROAR 1.1 with OLR; LIRA is an alternative under evaluation. OBR remains a goal. |
-| Output | ASIO and Inferno AoIP; experimental LSAC provides measurement-based 7.1.4-to-stereo output over WASAPI. |
+| Output | ASIO and Inferno AoIP. The development build adds [AES67](docs/aes67-output.md). Experimental LSAC provides measurement-based 7.1.4-to-stereo output over WASAPI. |
 | PCM upmix | Joint and FreeSurround, with DirectML/OpenVINO backends and CPU fallback. |
 | Media | Optional Media Foundation adaptation for Apple Music and Films & TV. |
 | Controls and visualization | FSA tray, web configuration, spatial objects, channel levels and session telemetry. English and Chinese follow FSA's startup language. |

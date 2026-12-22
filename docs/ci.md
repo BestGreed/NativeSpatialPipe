@@ -14,9 +14,9 @@ Zig and Rust toolchains, MinHook and patched ROAR 1.1 sources. Cargo fetch and
 build use lockfiles and the same registry configuration. Builds then use their
 prepared offline cache.
 
-The job builds the core product, MFT, PCM, browser backend and WASAPI, then
+The job builds the core product including AES67, MFT, PCM, the browser backend and WASAPI, then
 FreeSurround 480/240. It runs the source/boundary and Markdown checks, FSA
-build-time tests, Zig units, scheduler and web contracts, endpoint-preparation
+build-time tests, AES67 Rust and DLL checks, Zig units, scheduler and web contracts, endpoint-preparation
 and telemetry tests, synthetic profile extraction and frontend contracts.
 Results and logs are retained; no runnable release is automatically published.
 
@@ -24,7 +24,7 @@ Joint CPU/OpenVINO and inference models are outside this hosted job. The local
 candidate full build additionally covered `-WasapiUpmix` using a prepared SDK.
 Model availability, inference acceptance and device playback remain distinct.
 
-## Verification status
+## Earlier validation runs
 
 The refreshed candidate completed the full local product build with MFT, PCM,
 browser identity, WASAPI and CPU upmix. Local checks passed: 22 isolated
