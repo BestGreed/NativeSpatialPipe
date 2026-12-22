@@ -97,7 +97,15 @@ static int nsp_control_process(const wchar_t *action) {
     FILETIME ft;GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
     ULONGLONG seconds=now.QuadPart/10000000ULL-11644473600ULL;
     if(seconds<checked || seconds-checked>5 || disk!=(int)code)return 20;
-    if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic NSp %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
+    if(wcscmp(action,L"status")){
+        /* The scheduler publishes the failure name in the marker it already
+           writes for this request; without it the log only shows the exit code. */
+        wchar_t message[192],failure[80];
+        GetPrivateProfileStringW(L"NSP",L"Error",L"",failure,80,marker);
+        if(failure[0])swprintf(message,192,L"Sonic NSp %ls result=%lu error=%ls",action,code,failure);
+        else swprintf(message,192,L"Sonic NSp %ls result=%lu",action,code);
+        log_line(message,code==20?E_FAIL:S_OK);
+    }
     return (int)code;
 }
 #ifdef FSA_CONTROL_TEST

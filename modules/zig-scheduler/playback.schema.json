@@ -411,9 +411,11 @@
       "enum": [
         "asio",
         "aoip",
+        "aes67",
         "wasapi"
       ],
-      "default": "asio"
+      "default": "asio",
+      "description": "Output transport. aes67 sends RTP/L24; layout and downmix stay in the renderer."
     },
     "wasapi": {
       "type": [
@@ -504,6 +506,118 @@
         "interfaceIp",
         "mac"
       ]
+    },
+    "aes67": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[\\x20-\\x7E]*$",
+          "description": "Optional device name advertised in SDP and receiver device lists. Empty selects NSP-<COMPUTERNAME>; at most 63 printable ASCII characters."
+        },
+        "sourceFilter": {
+          "type": "boolean",
+          "default": true,
+          "description": "Emit an RFC 4570 single-source a=source-filter line for multicast flows. Default on; SSM/IGMPv3 receivers require it."
+        },
+        "ptimeUs": {
+          "type": "integer",
+          "enum": [1000, 4000],
+          "default": 1000,
+          "description": "Packet time: 1000 (1 ms, 48 samples) or 4000 (4 ms, 192 samples). Keep 1 ms unless the receiver cannot hold a 1 ms packet. At 4 ms with L24 a flow fits only two channels, so a wider layout needs more flows; an explicit flow over the payload budget is rejected."
+        },
+        "pacing": {
+          "enum": ["lowLatency", "standard"],
+          "default": "lowLatency",
+          "description": "RTP send pacing. lowLatency: least jitter, one CPU core per output session (all its flows share it). standard: least CPU, but the receiver needs a larger playout buffer."
+        },
+        "codec": {
+          "enum": ["L16", "L24"],
+          "description": "Linear PCM encoding: L16 or L24. Omitted selects L24."
+        },
+        "basePort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65534,
+          "default": 5004,
+          "description": "Even base RTP port. Multicast flows share it and differ by group; unicast flow k uses base + 2k."
+        },
+        "groupBase": {
+          "type": "string",
+          "default": "",
+          "description": "Base multicast group (flow k = base + k) or the unicast destination. Required when flows are omitted."
+        },
+        "sapAddress": {
+          "type": "string",
+          "default": "",
+          "description": "SAP announcement group. Empty uses 224.2.127.254:9875; a custom multicast group may be set."
+        },
+        "sapIntervalMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "SAP repeat interval in milliseconds (1000–300000, default 30000)."
+        },
+        "payloadType": {
+          "type": "integer",
+          "minimum": 96,
+          "maximum": 127,
+          "default": 96
+        },
+        "srcInterfaceIp": {
+          "type": "string",
+          "default": "",
+          "description": "Local IPv4 address of the sending interface. Required when any flow destination is multicast and the flow has no srcInterfaceIp; optional for unicast."
+        },
+        "ptp": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "The sender follows an external grandmaster and always uses software timestamping.",
+          "properties": {
+            "domain": { "type": "integer", "minimum": 0, "maximum": 127, "default": 0 },
+            "lockTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000, "default": 5000 }
+          }
+        },
+        "ptpDomain": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 127,
+          "default": 0
+        },
+        "flows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "Optional explicit flows. Omitted: groupBase derives the plan (multicast: base + k on port 5004; unicast: base + 2k on one destination). Present: 1-8 flows with contiguous channelOffset covering the layout exactly, one unique destination each (two multicast flows may never share a group), 1-8 channels per flow (16ch = 2 x 8ch), and even ports in 1024-65534.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["destIp", "channels"],
+            "properties": {
+              "destIp": {"type": "string", "description": "IPv4 destination of this flow: a unicast address or a multicast group. Required."},
+              "port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 5004, "description": "UDP port of this flow. 0 selects the session basePort. Multicast flows normally share basePort and differ by group; explicit rows may name another even port."},
+              "channels": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Wire channels in this flow, 1–8; the 1440-byte payload budget can lower the maximum. 16-channel layouts split as 2 x 8."},
+              "channelOffset": {"type": "integer", "minimum": 0, "maximum": 15, "description": "First wire channel of this flow in the session-wide interleaved input (flow0=0, flow1=8 for 16ch)."},
+              "payloadType": {"type": "integer", "minimum": 96, "maximum": 127, "description": "Omitted inherits the session-level payloadType."},
+              "srcInterfaceIp": {"type": "string", "default": "", "description": "Per-flow egress interface. Empty inherits the session-level srcInterfaceIp."}
+            }
+          }
+        },
+        "channelMap": {
+          "type": ["array", "null"],
+          "minItems": 2,
+          "maxItems": 16,
+          "description": "Optional wire order: transmitted channel k is renderer source channel channelMap[k]; omitted keeps renderer order. Must be a permutation of 0..channels-1.",
+          "items": {"type": "integer", "minimum": 0, "maximum": 15}
+        }
+      },
+      "description": "AES67 RTP output. The media rate is fixed at 48 kHz; channel count, order and labels come from outputLayout. Use ptimeUs and pacing to match the network and the receiver; TTL 32 and the per-session SSRC are fixed by the protocol."
     },
     "unifiedSlotProfile": {
       "enum": ["standard", "dtsxHtCompact"],
@@ -879,13 +993,39 @@
         "if": {
           "properties": {
             "outputBackend": {
-              "const": "wasapi"
+              "const": "aes67"
             }
           },
           "required": [
             "outputBackend"
           ]
         },
+        "then": {
+          "required": [
+            "aes67",
+            "outputLayout"
+          ],
+          "properties": {
+            "aes67": {
+              "type": "object"
+            },
+            "sourcePolicy": { "enum": ["fixed", "unified"] },
+            "sampleRate": {
+              "const": 48000
+            }
+          }
+        },
+        "else": {
+          "if": {
+            "properties": {
+              "outputBackend": {
+                "const": "wasapi"
+              }
+            },
+            "required": [
+              "outputBackend"
+            ]
+          },
         "then": {
           "required": [
             "wasapi",
@@ -935,6 +1075,7 @@
               "pattern": "^asio:"
             }
           }
+        }
         }
       }
     },

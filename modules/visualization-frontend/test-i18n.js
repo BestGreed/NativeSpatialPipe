@@ -9,9 +9,19 @@ assert.equal(normalizeLanguage('zh'),'zh');
 for(const value of ['en','fr','',null,undefined])assert.equal(normalizeLanguage(value),'en');
 assert.equal(translate('配置与状态','en'),'Configuration and status');
 assert.equal(translate('配置与状态','zh'),'配置与状态');
+assert.equal(translate('自动跟随活动流','en'),'Follow active stream');
+assert.equal(translate('AES67 默认使用固定源流。','en'),'AES67 defaults to a fixed source stream.');
 assert.equal(translate('输出槽 3 的设备输出通道','en'),'Output slot 3 device output channel');
 assert.equal(translate('asio:{1234} 48000 7.1.4','en'),'asio:{1234} 48000 7.1.4');
 assert.equal(translate('C → 第 2 路','en'),'C → channel 2');
+// The AES67 panel only states the protocol-fixed values in a read-only note;
+// the editable fixed parameters (rate, TTL, SSRC, timestamping, GMID) are gone.
+assert.equal(translate('打包与负载','en'),'Packing and payload');
+assert.equal(translate('固定参数：48 kHz · L24 · 组播 TTL 32 · SSRC 自动生成 · 软件时间戳。','en'),'Fixed values: 48 kHz · L24 · multicast TTL 32 · SSRC automatic · software timestamp.');
+assert.equal(translate('打包时长','en'),'Packet duration');
+assert.equal(translate('声道不能在流之间留空或重复','en'),'Channels must not be skipped or repeated across flows');
+assert.equal(english['AES67 PTP GMID 必须留空，由模块从锁定的时钟取得'],undefined,'the legacy PTP GMID mapping is removed');
+for(const gone of ['PTP 时间戳模式','时间戳模式必须是','AES67 PTP 时间戳模式必须是 auto、software 或 hardware','仅组播目标生效，默认 32；单播忽略。逐流 TTL 为 0 时继承此值。','网卡驱动通常只提供软件时间戳','PTP 拓扑模式','由模块从锁定的时钟取得'])assert.equal(english[gone],undefined,'removed transport knobs have no UI text');
 for(const name of ['index.html','configuration.html']){
   const html=readFileSync(new URL(name,import.meta.url),'utf8');
   assert.ok(html.indexOf('/ui-language.js')<html.indexOf('<body'));

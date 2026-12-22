@@ -295,6 +295,13 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     if (std.mem.eql(u8, command, "status")) return observe(root, home);
     return error.UnsupportedCommand;
 }
+/// Content of hook-status.ini, which the FSA adapter (nsp_control.h) reads.
+/// The adapter only logs the numeric result, so a failed action publishes its
+/// error name here and the adapter appends it to the log line.
+fn statusMarker(code: u8, checked: i64, ident: []const u8, failure: ?[]const u8) ![]u8 {
+    return u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\nError={s}\n", .{ code, checked, ident, failure orelse "" });
+}
+
 pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     var failure: ?[]const u8 = null;
     const code = action(args, root, home) catch |err| blk: {
@@ -313,7 +320,7 @@ pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     }
     const ident = u.option(args, "--request-id") orelse "manual";
     if (std.mem.indexOfAny(u8, ident, "\r\n") != null) return error.InvalidRequestId;
-    const text = try u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\n", .{ code, checked, ident });
+    const text = try statusMarker(code, checked, ident, failure);
     defer a.free(text);
     const disk = try u.join(&.{ home, "hook-status.ini" });
     defer a.free(disk);
@@ -322,6 +329,15 @@ pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     defer a.free(bytes);
     try std.io.getStdOut().writer().print("{s}\n", .{bytes});
     return code;
+}
+
+test "status marker carries the failure name the adapter logs" {
+    const ok = try statusMarker(11, 1_700_000_000, "manual", null);
+    defer a.free(ok);
+    try std.testing.expect(std.mem.endsWith(u8, ok, "\nError=\n"));
+    const failed = try statusMarker(20, 1_700_000_000, "manual", "InvalidAes67FlowChannels");
+    defer a.free(failed);
+    try std.testing.expect(std.mem.endsWith(u8, failed, "\nError=InvalidAes67FlowChannels\n"));
 }
 
 test "orphan retirement ignores replacement runtime and requires dead session processes" {

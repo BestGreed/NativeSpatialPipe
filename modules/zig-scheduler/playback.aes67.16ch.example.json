@@ -1,0 +1,61 @@
+{
+  "outputBackend": "aes67",
+  "sourcePolicy": "fixed",
+  "sourceStream": 0,
+  "recording": {
+    "pcm": false,
+    "telemetrySnapshots": false
+  },
+  "renderer": "roar",
+  "mode": "olr",
+  "bridgeDll": "C:/path/to/nsp_croksor.dll",
+  "asioDll": "",
+  "driver": "",
+  "aes67": {
+    "payloadType": 96,
+    "srcInterfaceIp": "192.0.2.63",
+    "ptpDomain": 0,
+    "sourceFilter": true,
+    "flows": [
+      {
+        "destIp": "239.1.0.1",
+        "port": 5004,
+        "channels": 8,
+        "channelOffset": 0,
+        "payloadType": 96,
+        "srcInterfaceIp": "192.0.2.63"
+      },
+      {
+        "destIp": "239.1.0.2",
+        "port": 5004,
+        "channels": 8,
+        "channelOffset": 8,
+        "payloadType": 96,
+        "srcInterfaceIp": "192.0.2.63"
+      }
+    ],
+    "channelMap": [
+      6,
+      7,
+      2,
+      3,
+      8,
+      9,
+      4,
+      5,
+      0,
+      1,
+      10,
+      11,
+      14,
+      15,
+      12,
+      13
+    ]
+  },
+  "outputLayout": "9.1.6",
+  "channelOrder": "olr",
+  "clockSync": true,
+  "prebufferFrames": 0,
+  "drainTimeoutMs": 5000
+}
