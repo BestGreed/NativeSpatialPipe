@@ -4,7 +4,7 @@
 //!
 //! Standard shape (AES67-2023 sec 6.3 line 1332-1333): every multicast stream
 //! uses RTP port 5004; flows are distinguished by unique administrative-scope
-//! multicast groups (sec 6.1.3 line 1258-1260). Unicast flows use base + k.
+//! multicast groups (sec 6.1.3 line 1258-1260). Unicast flows use base + 2k.
 const std = @import("std");
 
 pub const max_channels: u16 = 16;
@@ -108,16 +108,33 @@ pub fn defaultBitDepth(rate: u32) BitDepth {
 
 /// One RTP flow in a multi-flow AES67 session.
 pub const Flow = struct {
-    /// Empty is allowed only when the flow comes from auto/single derivation.
+    /// The first row anchors automatic destinations on subsequent rows.
     destIp: []const u8 = "",
-    /// UDP port. 0 (omitted) inherits `basePort`; any other value must be even
-    /// and in 1024-65534. Multicast flows share the base port and differ by
-    /// group; unicast flows walk base + 2k.
-    port: u16 = 0,
+    /// Zero explicitly inherits basePort. Only an omitted port on an automatic
+    /// unicast row follows the first effective port in steps of two.
+    port: ?u16 = null,
     channels: u16 = 8,
     channelOffset: u16 = 0,
     payloadType: ?u8 = null,
     srcInterfaceIp: []const u8 = "",
+
+    // Omission is valid in the file. An explicit JSON null is not a port.
+    pub fn jsonFieldType(comptime field: std.builtin.Type.StructField) type {
+        return if (std.mem.eql(u8, field.name, "port")) u16 else field.type;
+    }
+
+    // Preserve omitted ports in the scheduler's typed handoff to the host.
+    pub fn jsonStringify(self: Flow, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (std.meta.fields(Flow)) |field| {
+            const value = @field(self, field.name);
+            if (@typeInfo(field.type) != .Optional or value != null) {
+                try writer.objectField(field.name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const Ptp = struct {
@@ -295,6 +312,16 @@ fn balancedCounts(channels: u16, flow_count: u8, counts: *[max_flows]u16) void {
     }
 }
 
+fn continuation(base: Destination, index: usize) !Destination {
+    if (!base.multicast) return base;
+    const address = allocateFlowGroup(base.address, @intCast(index)) orelse return error.InvalidAes67Destination;
+    return .{ .address = address, .multicast = true };
+}
+
+fn unicastPort(first: u16, index: usize) !u16 {
+    return std.math.add(u16, first, @intCast(2 * index)) catch return error.InvalidAes67Port;
+}
+
 fn appendFlow(
     prepared: *Prepared,
     index: usize,
@@ -418,8 +445,19 @@ pub fn prepare(file: File, channels: usize) !Prepared {
             if (flow.channels == 0 or flow.channels > flow_cap) return error.InvalidAes67FlowChannels;
             if (flow.channels > total -| offset) return error.InvalidAes67FlowChannels;
             if (flow.channelOffset != offset) return error.InvalidAes67FlowOffset;
-            const dest = try resolveDestination(flow.destIp);
-            const port = if (flow.port == 0) file.basePort else flow.port;
+            const automatic = flow.destIp.len == 0;
+            if (automatic and count == 0) return error.Aes67RequiresFlowDestination;
+            const first = &prepared.flows[0];
+            const dest = if (automatic)
+                try continuation(.{ .address = first.dest_ip, .multicast = first.multicast }, count)
+            else
+                try resolveDestination(flow.destIp);
+            const port = if (flow.port) |explicit|
+                (if (explicit == 0) file.basePort else explicit)
+            else if (automatic and !dest.multicast)
+                try unicastPort(first.port, count)
+            else
+                file.basePort;
             if (port < 1024 or port % 2 != 0) return error.InvalidAes67Port;
             if (@as(usize, flow.channels) * samples * bytes_per_sample > max_payload_bytes)
                 return error.Aes67PayloadTooLarge;
@@ -452,19 +490,9 @@ pub fn prepare(file: File, channels: usize) !Prepared {
         var index: usize = 0;
         var derived_offset: u16 = 0;
         while (index < flow_count) : (index += 1) {
-            // Multicast: group base + k on the shared 5004 port. Unicast: same
-            // destination, flow k gets base + k (even ports).
-            const dest_address = if (base.multicast)
-                allocateFlowGroup(base.address, @intCast(index)) orelse return error.InvalidAes67Destination
-            else
-                base.address;
-            // RTP keeps even media ports (the odd neighbour is RTCP), so a
-            // unicast session walks base + 2k: 5004, 5006, 5008...
-            const port: u16 = if (base.multicast)
-                file.basePort
-            else
-                std.math.add(u16, file.basePort, @intCast(2 * index)) catch return error.InvalidAes67Port;
-            try appendFlow(&prepared, index, .{ .address = dest_address, .multicast = base.multicast }, port, counts[index], derived_offset, file.payloadType, source);
+            const dest = try continuation(base, index);
+            const port = if (base.multicast) file.basePort else try unicastPort(file.basePort, index);
+            try appendFlow(&prepared, index, dest, port, counts[index], derived_offset, file.payloadType, source);
             derived_offset += counts[index];
         }
         count = flow_count;

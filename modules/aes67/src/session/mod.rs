@@ -94,6 +94,7 @@ pub const BUFFER_TOO_SMALL: i32 = -9;
 /// EXTENSION: gm mode was requested but the interface MAC could not provide an
 /// EUI-64 clock identity, so the sender refuses to fake a grandmaster identity.
 pub const PTP_IDENTITY: i32 = -10;
+pub const CANCELLED: i32 = -11;
 
 const STARTED: u32 = 1;
 const SENDER_EXITED: u32 = 2;
@@ -246,6 +247,10 @@ struct Worker {
     run: Arc<Run>,
 }
 
+// The worker may prepare the first SDP at lock, but the first announcement
+// and media send require one final acceptance from the start caller.
+type StartupReply = Result<mpsc::SyncSender<()>, Failure>;
+
 #[derive(Default)]
 pub struct Session {
     config: Mutex<Option<Arc<Config>>>,
@@ -265,6 +270,10 @@ impl Session {
     }
 
     pub fn start(&self) -> i32 {
+        self.start_cancellable(|| false)
+    }
+
+    pub fn start_cancellable(&self, mut cancelled: impl FnMut() -> bool) -> i32 {
         let mut worker = lock(&self.worker);
         if worker.is_some() {
             return STATE;
@@ -272,6 +281,9 @@ impl Session {
         let Some(config) = lock(&self.config).clone() else {
             return STATE;
         };
+        if cancelled() {
+            return CANCELLED;
+        }
         *lock(&self.last) = Counters::default();
         let (mode, source) = match timestamp_source(config.mode) {
             Ok(pair) => pair,
@@ -281,6 +293,9 @@ impl Session {
             Ok(network) => network,
             Err(failure) => return failure.code,
         };
+        if cancelled() {
+            return CANCELLED;
+        }
         let run = Arc::new(Run {
             audio: Mutex::new(Audio {
                 // Capacity is the only bound. A steady 10 ms block fills at
@@ -332,31 +347,61 @@ impl Session {
             Ok(join) => join,
             Err(_) => return IO,
         };
-        *lock(&self.audio_handle) = Some(Arc::clone(&run));
-        // Bound the startup wait so a stuck worker cannot hang the host.
+        self.await_start(&mut worker, Worker { join, run }, start_rx, cancelled)
+    }
+
+    // The host callback belongs to the control thread. Never move it or its
+    // borrowed context into the pacer, or make stop race the startup mutex.
+    fn await_start(
+        &self,
+        worker: &mut Option<Worker>,
+        pending: Worker,
+        rx: mpsc::Receiver<StartupReply>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> i32 {
+        let run = &pending.run;
+        // Preserve the legacy status/counters view during clock acquisition.
+        *lock(&self.audio_handle) = Some(Arc::clone(run));
         let wait = run.config.lock_timeout.min(Duration::from_secs(120)) + Duration::from_secs(1);
-        match start_rx.recv_timeout(wait) {
-            Ok(Ok(())) => {
-                *worker = Some(Worker { join, run });
-                0
+        let deadline = Instant::now() + wait;
+        let result = loop {
+            if cancelled() {
+                break CANCELLED;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                run.cancel.store(true, Ordering::Release);
-                *lock(&self.audio_handle) = None;
-                // close() retains ownership until the worker and its helpers exit.
-                *worker = Some(Worker { join, run });
-                LOCK_TIMEOUT
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break LOCK_TIMEOUT;
             }
-            response => {
-                let _ = join.join();
-                *lock(&self.audio_handle) = None;
-                *lock(&self.last) = *lock(&run.counters);
-                response
-                    .ok()
-                    .and_then(Result::err)
-                    .map_or(WORKER_FAILURE, |failure| failure.code)
+            let response = rx.recv_timeout(remaining.min(Duration::from_millis(25)));
+            if matches!(response, Err(mpsc::RecvTimeoutError::Timeout)) {
+                continue;
             }
+            // Cancellation takes precedence even if the sender just locked.
+            if cancelled() {
+                break CANCELLED;
+            }
+            match response {
+                Ok(Ok(accept)) => {
+                    event(&self.events, STARTED, Failure::new(0));
+                    let _ = accept.send(());
+                    break 0;
+                }
+                failure => {
+                    let _ = pending.join.join();
+                    *lock(&self.audio_handle) = None;
+                    *lock(&self.last) = *lock(&run.counters);
+                    return failure.ok().and_then(Result::err)
+                        .map_or(WORKER_FAILURE, |failure| failure.code);
+                }
+            }
+        };
+        if result != 0 {
+            run.cancel.store(true, Ordering::Release);
+            *lock(&self.audio_handle) = None;
         }
+        // On cancellation or timeout close() retains the worker until joined.
+        *worker = Some(pending);
+        result
     }
 
     pub fn stop(&self, timeout_ms: u32) -> i32 {
@@ -931,7 +976,7 @@ impl Network {
         mut self,
         run: &Run,
         events: &Events,
-        startup: &mut Option<mpsc::SyncSender<Result<(), Failure>>>,
+        startup: &mut Option<mpsc::SyncSender<StartupReply>>,
     ) -> Result<(), Failure> {
         let mut stream = Stream::new(
             run.config.channels,
@@ -1060,12 +1105,21 @@ impl Network {
                         && stream.last_fit.is_some_and(|old| {
                             (old.ptp_ns(now) - fit.ptp_ns(now)).abs() <= NS_PER_MS
                         });
+                    if run.cancel.load(Ordering::Acquire) {
+                        break Ok(());
+                    }
                     self.activate(run, &mut stream, media, reference, now, preserve_grid);
                     log_transition = true;
                     self.update_clock(run, now, fit, media);
                     if let Some(tx) = startup.take() {
-                        event(events, STARTED, Failure::new(0));
-                        let _ = tx.send(Ok(()));
+                        // Startup only. No callback, file I/O or handshake is
+                        // needed on subsequent media slots or PTP relocks.
+                        let (accept, permission) = mpsc::sync_channel(1);
+                        if tx.send(Ok(accept)).is_err() || permission.recv().is_err() {
+                            // An unpublished SDP needs no SAP withdrawal.
+                            stream.descriptions.clear();
+                            break Ok(());
+                        }
                     }
                 }
                 // Re-locking to the same GM also ends this holdover window.
@@ -2014,14 +2068,8 @@ mod tests {
         assert_eq!(mixed.max_wake_late_us, 2_500);
     }
 
-    #[test]
-    fn join_timeout_retains_handle_for_a_clean_retry() {
-        let session = Session::default();
-        let (finish, wait) = mpsc::channel::<()>();
-        let join = thread::spawn(move || {
-            wait.recv().unwrap();
-        });
-        let run = Arc::new(Run {
+    fn test_run() -> Arc<Run> {
+        Arc::new(Run {
             config: Arc::new(test_config()),
             audio: Mutex::new(Audio {
                 ring: Ring::new(48, 1),
@@ -2032,7 +2080,80 @@ mod tests {
             counters: Mutex::new(Counters::default()),
             ptp_status: Mutex::new(None),
             descriptions: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn startup_cancel_interrupts_wait_and_wins_over_late_lock() {
+        for locked in [false, true] {
+            let session = Session::default();
+            let run = test_run();
+            let observed = Arc::clone(&run);
+            let join = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !observed.cancel.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (accept, permission) = mpsc::sync_channel(1);
+            if locked {
+                tx.send(Ok(accept)).unwrap();
+            }
+            let mut checks = 0;
+            let status = session.await_start(&mut lock(&session.worker), Worker { join, run }, rx, || {
+                checks += 1;
+                checks == 2
+            });
+            assert_eq!(status, CANCELLED);
+            if locked {
+                assert_eq!(permission.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            }
+            assert!(lock(&session.audio_handle).is_none());
+            assert!(session.poll().is_none());
+            assert!(lock(&session.worker).as_ref().unwrap().run.cancel.load(Ordering::Acquire));
+            assert_eq!(session.stop(1000), 0);
+            assert_eq!(session.poll().unwrap().kind, STOP_COMPLETE);
+            assert!(lock(&session.worker).is_none());
+        }
+    }
+
+    #[test]
+    fn startup_worker_timeout_clears_the_pending_run_without_started() {
+        let session = Session::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Err(Failure::new(LOCK_TIMEOUT))).unwrap();
+        let worker = Worker { join: thread::spawn(|| {}), run: test_run() };
+        assert_eq!(session.await_start(&mut lock(&session.worker), worker, rx, || false), LOCK_TIMEOUT);
+        assert!(session.poll().is_none());
+        assert!(lock(&session.worker).is_none());
+        assert!(lock(&session.audio_handle).is_none());
+    }
+
+    #[test]
+    fn startup_success_publishes_started_and_retains_worker() {
+        let session = Session::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (accept, permission) = mpsc::sync_channel(1);
+        tx.send(Ok(accept)).unwrap();
+        let worker = Worker { join: thread::spawn(|| {}), run: test_run() };
+        assert_eq!(session.await_start(&mut lock(&session.worker), worker, rx, || false), 0);
+        assert!(permission.try_recv().is_ok());
+        assert_eq!(session.poll().unwrap().kind, STARTED);
+        assert!(lock(&session.audio_handle).is_some());
+        assert_eq!(session.stop(1000), 0);
+        assert_eq!(session.poll().unwrap().kind, STOP_COMPLETE);
+    }
+
+    #[test]
+    fn join_timeout_retains_handle_for_a_clean_retry() {
+        let session = Session::default();
+        let (finish, wait) = mpsc::channel::<()>();
+        let join = thread::spawn(move || {
+            wait.recv().unwrap();
         });
+        let run = test_run();
         *lock(&session.worker) = Some(Worker { join, run });
         assert_eq!(session.stop(0), JOIN_TIMEOUT);
         assert!(session.poll().is_none());

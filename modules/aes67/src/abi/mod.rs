@@ -598,6 +598,18 @@ pub unsafe extern "C" fn nsp_aes67_start(handle: *mut Session) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_aes67_start_cancellable(
+    handle: *mut Session,
+    should_cancel: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(session), Some(check)) = (unsafe { handle.as_ref() }, should_cancel) else {
+        return session::INVALID;
+    };
+    session.start_cancellable(|| unsafe { check(context) != 0 })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_aes67_stop(handle: *mut Session, timeout_ms: u32) -> i32 {
     unsafe { handle.as_ref() }.map_or(session::INVALID, |h| h.stop(timeout_ms))
 }

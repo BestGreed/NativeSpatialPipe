@@ -2,10 +2,16 @@
 
 [ModerRAS](https://github.com/ModerRAS) contributed the AES67 sender in
 [PR #1](https://github.com/BestGreed/NativeSpatialPipe/pull/1). The public
-history retains the original commits through `f895635`. The integration
-uses public `9e1a01e` as its starting point and takes the AES67 changes
-from development revision `2730dbf`. The capture profile from
-[PR #3](https://github.com/BestGreed/NativeSpatialPipe/pull/3) remains in place.
+history retains the original commits through `f895635`. The original integration
+started at public `9e1a01e` and incorporated development revision `2730dbf`.
+The capture profile from [PR #3](https://github.com/BestGreed/NativeSpatialPipe/pull/3)
+remains in place.
+
+The next update builds on public `e5a0fe9` and takes the shared changes from
+development revision `33441de`. It separates output drafts in the editor,
+keeps inherited settings out of the saved flow overrides and makes AES67
+startup cancellable. See the [playback guide](user-guide.md#playback-configuration)
+and [sender interface](../modules/aes67/INTERFACE.md).
 
 The [source manifest](core-source-manifest.json) records each shipped file's
 SHA-256 after normalizing CRLF to LF. For shared implementation files,

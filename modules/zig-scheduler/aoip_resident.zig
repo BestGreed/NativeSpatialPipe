@@ -4,6 +4,7 @@ const std=@import("std");
 const u=@import("common.zig");
 const a=u.a;
 const c=u.c;
+const playback = @import("desktop_playback.zig");
 const Request=struct{id:[]const u8,argv:[][]const u8};
 const Ready=struct{pid:u32,created:u64,owner:u32,ownerCreated:u64};
 const Status=*const fn(?*anyopaque,*[8]u64) callconv(.C) c_int;
@@ -29,8 +30,9 @@ fn alive(home:[]const u8,owner:u32) bool {
 pub fn start(args:[]const []const u8,root:[]const u8,home:[]const u8) !void {
     const path=u.option(args,"--playback-config") orelse return;
     const bytes=try u.read(path);defer a.free(bytes);
-    var profile=try @import("desktop_playback.zig").parse(a,bytes);defer profile.deinit();
-    if(!std.mem.eql(u8,profile.value.outputBackend,"aoip"))return;
+    if (!try playback.wantsAoip(a, bytes)) return;
+    var profile = try playback.parse(a, bytes);
+    defer profile.deinit();
     const ownerText=u.option(args,"--owner-pid") orelse return error.OwnerRequired;
     const owner=try std.fmt.parseInt(u32,ownerText,10);
     if(alive(home,owner))return;
@@ -50,12 +52,14 @@ pub fn start(args:[]const []const u8,root:[]const u8,home:[]const u8) !void {
 pub fn serve(args:[]const []const u8,root:[]const u8,home:[]const u8) !void {
     const owner=try std.fmt.parseInt(u32,u.option(args,"--owner-pid") orelse return error.OwnerRequired,10);
     const ownerCreated=(try u.processIdentity(owner)) orelse return error.OwnerExited;
+    const bytes=try u.read(u.option(args,"--playback-config") orelse return error.PlaybackConfigRequired);defer a.free(bytes);
+    var profile = try playback.parse(a, bytes);
+    defer profile.deinit();
+    if (!std.mem.eql(u8, profile.value.outputBackend, "aoip")) return error.AoipConfigRequired;
     const mutexName=try u.fmt("Local\\NSP.AoipResident.{d}.{d}",.{owner,ownerCreated});defer a.free(mutexName);
     const mutex=c.CreateMutexW(null,0,(try u.wide(mutexName)).ptr) orelse return error.ResidentMutex;
     defer _=c.CloseHandle(mutex);
     if(c.GetLastError()==c.ERROR_ALREADY_EXISTS)return;
-    const bytes=try u.read(u.option(args,"--playback-config") orelse return error.PlaybackConfigRequired);defer a.free(bytes);
-    var profile=try @import("desktop_playback.zig").parse(a,bytes);defer profile.deinit();
     const network=try @import("aoip_config.zig").native(profile.value.aoip orelse return error.AoipConfigRequired);
     var lib=try u.library(profile.value.bridgeDll);defer lib.close();
     const Create=*const fn(*const @import("aoip_config.zig").Native,u32) callconv(.C) ?*anyopaque;

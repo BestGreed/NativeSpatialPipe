@@ -42,7 +42,12 @@ fn testClose(handle: ?*anyopaque) callconv(.C) void {
 }
 
 test "prepared PCM rings attach once before activation and retry a late source independently" {
- const dll = try std.fs.cwd().realpathAlloc(u.a, "build/nsp-product/runtime/release/nsp_croksor.dll");
+ // Exercise the same bridge as the host. A standalone Croksor build uses
+ // its own default directory. Never hide a broken product DLL by retrying it.
+ const dll = std.fs.cwd().realpathAlloc(u.a, n.default_render_bridge) catch |err| switch (err) {
+  error.FileNotFound => try std.fs.cwd().realpathAlloc(u.a, "build/roar-native/release/nsp_croksor.dll"),
+  else => return err,
+ };
  defer u.a.free(dll);
  const config = d.Config{ .bridgeDll = dll, .asioDll = "unused", .driver = "unused", .sourcePolicy = "unified", .unifiedSlotProfile = .dtsxHtCompact };
  var pipeline = try n.Pipeline.initUnified(dll, "unused.f32", false, 1.0, config);
