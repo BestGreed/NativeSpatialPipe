@@ -84,6 +84,17 @@ def main():
                 assert request('GET', '/api/web/bootstrap', headers={'Origin': 'https://evil.example'})[0] == 403
                 assert request('GET', '/api/web/bootstrap', headers={'Sec-Fetch-Site': 'cross-site'})[0] == 403
                 checks.append('host-origin-and-cross-site-protection')
+                navigation = {'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate',
+                              'Sec-Fetch-Dest': 'document'}
+                assert request('GET', '/configuration.html', headers=navigation)[0] == 200
+                assert request('GET', '/', headers=navigation)[0] == 200
+                for path in ['/api/web/bootstrap', '/app.js']:
+                    assert request('GET', path, headers=navigation)[0] == 403, path
+                for extra in [{'Sec-Fetch-Mode': 'cors'}, {'Sec-Fetch-Dest': 'iframe'},
+                              {'Origin': 'https://evil.example'}, {'Host': 'evil.example'}]:
+                    assert request('GET', '/configuration.html', headers={**navigation, **extra})[0] == 403, extra
+                assert request('POST', '/configuration.html', '{}', navigation)[0] == 403
+                checks.append('cross-site-ui-document-navigation-only')
                 initial = get('/api/web/config/playback')
                 paths = initial['formDefaults']
                 pcm = root / 'build/pcm-capture-v1'
