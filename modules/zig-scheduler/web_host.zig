@@ -226,6 +226,12 @@ fn drivers(stream: std.net.Stream) !void {
     }
     try send(stream, 200, .{ .drivers = result.items });
 }
+fn isUiDocument(path: []const u8) bool {
+    if (std.mem.eql(u8, path, "/")) return true;
+    if (std.mem.indexOfAny(u8, path, "\\%?#") != null or std.mem.indexOf(u8, path, "..") != null) return false;
+    return std.mem.endsWith(u8, path, ".html");
+}
+
 fn handle(ctx: Context, stream: std.net.Stream) !void {
     var io = try SocketIO.init(stream, 2000);
     var buffer: [73728]u8 = undefined;
@@ -249,7 +255,10 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     defer a.free(origin_expected);
     var host_ok = false;
     var host_seen = false;
-    var origin_ok = true;
+    var origin_header_ok = true;
+    var cross_site = false;
+    var navigation_mode = false;
+    var document_destination = false;
     var authorized = false;
     var size: usize = 0;
     var length_seen = false;
@@ -259,14 +268,22 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         const name = line[0..colon];
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "Host")) { if (host_seen) return error.BadRequest; host_seen = true; host_ok = std.mem.eql(u8, value, authority); }
-        if (std.ascii.eqlIgnoreCase(name, "Origin")) origin_ok = origin_ok and std.mem.eql(u8, value, origin_expected);
+        if (std.ascii.eqlIgnoreCase(name, "Origin")) origin_header_ok = origin_header_ok and std.mem.eql(u8, value, origin_expected);
         if (std.ascii.eqlIgnoreCase(name, "X-NSP-Token")) authorized = std.mem.eql(u8, value, ctx.token);
-        if (std.ascii.eqlIgnoreCase(name, "Sec-Fetch-Site") and std.mem.eql(u8, value, "cross-site")) origin_ok = false;
+        if (std.ascii.eqlIgnoreCase(name, "Sec-Fetch-Site") and std.mem.eql(u8, value, "cross-site")) cross_site = true;
+        if (std.ascii.eqlIgnoreCase(name, "Sec-Fetch-Mode") and std.mem.eql(u8, value, "navigate")) navigation_mode = true;
+        if (std.ascii.eqlIgnoreCase(name, "Sec-Fetch-Dest") and std.mem.eql(u8, value, "document")) document_destination = true;
         if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) return error.BadRequest;
         if (std.ascii.eqlIgnoreCase(name, "Content-Type")) json_type = std.mem.eql(u8, value, "application/json");
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) { if (length_seen) return error.BadRequest; length_seen = true; size = try std.fmt.parseInt(usize, value, 10); }
     }
-    if (!host_ok or !origin_ok) return send(stream, 403, .{ .@"error" = "OriginRejected" });
+    // A browser network-error page (such as Edge's chrome-error://chromewebdata)
+    // has an opaque origin; its Reload button sends a top-level document GET
+    // marked Sec-Fetch-Site: cross-site. A normal link from another site does
+    // too. Allow only read-only HTML document navigations; API reads,
+    // subresources, writes and any Host/Origin mismatch keep the strict checks.
+    const ui_document_navigation = std.mem.eql(u8, method, "GET") and navigation_mode and document_destination and isUiDocument(path);
+    if (!host_ok or !origin_header_ok or (cross_site and !ui_document_navigation)) return send(stream, 403, .{ .@"error" = "OriginRejected" });
     if (std.mem.eql(u8, method, "GET")) {
         if (std.mem.eql(u8,path,"/ui-language.js")) return backend.sendResponse(stream,200,"text/javascript; charset=utf-8",if(std.mem.eql(u8,ctx.language,"zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";");
         if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
